@@ -82,14 +82,11 @@ export default function STFInput({ session, enableButton }: STFInputProps) {
 	async function executeSTF() {
 		if (!selectedFile) return;
 
-		const isMp3 = selectedFile.name.toLowerCase().endsWith('.mp3');
-		const format = isMp3 ? 'mp3' : 'wav';
-
 		try {
 			setStfStatus('Processing...');
 			setIsProcessing(true);
 
-			await session.processSTF(selectedFile, format, '');
+			await session.processSTF(selectedFile, '');
 
 			setStfStatus('Completed');
 		} catch (error) {
@@ -136,15 +133,9 @@ export default function STFInput({ session, enableButton }: STFInputProps) {
 							<div className="file-info-icon">&#127925;</div>
 							<div className="file-info-details">
 								<div className="file-info-name">{selectedFile.name}</div>
-								<div className="file-info-size">
-									{formatFileSize(selectedFile.size)}
-								</div>
+								<div className="file-info-size">{formatFileSize(selectedFile.size)}</div>
 							</div>
-							<button
-								className="btn-sm stf-execute"
-								disabled={isProcessing}
-								onClick={executeSTF}
-							>
+							<button className="btn-sm stf-execute" disabled={isProcessing} onClick={executeSTF}>
 								Execute
 							</button>
 							<button className="file-info-remove" onClick={removeFile}>
@@ -152,9 +143,7 @@ export default function STFInput({ session, enableButton }: STFInputProps) {
 							</button>
 						</div>
 					)}
-					{stfStatus && (
-						<span className={`status ${stfStatusClass}`}>{stfStatus}</span>
-					)}
+					{stfStatus && <span className={`status ${stfStatusClass}`}>{stfStatus}</span>}
 				</div>
 			</div>
 		</>

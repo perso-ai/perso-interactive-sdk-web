@@ -1,8 +1,10 @@
 import { ChatState, ChatTool, type LLMStreamChunk, type ProcessLLMOptions } from './types';
 import { LLMError, LLMStreamingResponseError, llmStreamError, SessionSocketError } from '../shared/error';
 import { removeEmoji } from '../shared/text';
+import { resolveApiServer } from '../shared/api-server';
 import { LlmWsStream } from './llm-ws';
 import { SessionSocket } from './session-socket';
+import { takeSpan } from './trace/tracer';
 
 /** Maximum number of tool follow-up rounds before aborting to prevent infinite loops. */
 const MAX_TOOL_ROUNDS = 10;
@@ -12,16 +14,14 @@ const MAX_TOOL_ROUNDS = 10;
  */
 export interface LlmProcessorCallbacks {
 	onChatStateChange: (add: ChatState | null, remove: ChatState | null) => void;
-	onError: (error: Error) => void;
-	onChatLog: (message: string, isUser: boolean) => void;
-	onTTSTF: (message: string) => void;
 }
 
 /**
  * Configuration for LlmProcessor construction.
  */
 export interface LlmProcessorConfig {
-	apiServer: string;
+	/** Internal. Defaults to `DEFAULT_API_SERVER` when omitted. */
+	apiServer?: string;
 	sessionId: string;
 	clientTools: Array<ChatTool>;
 	callbacks: LlmProcessorCallbacks;
@@ -32,6 +32,22 @@ export interface LlmProcessorConfig {
 	 * so existing standalone constructions keep working unchanged.
 	 */
 	getSocket?: () => SessionSocket;
+	/**
+	 * Internal. Whether an interactive agent runs this session's LLM turns.
+	 * Only then does the server's per-call `execute_only` override
+	 * `ChatTool.executeOnly`: the server tags every tool_call, with `false` on a
+	 * plain session, which must not cancel a tool the caller marked executeOnly.
+	 * `Session` supplies it from the session row; when omitted the local flag wins.
+	 */
+	isInteractiveAgentSession?: () => Promise<boolean>;
+}
+
+interface ToolCallResult {
+	toolCallId: string;
+	chatTool: ChatTool;
+	chatToolResult: object;
+	/** Whether this call ends the turn without a follow-up LLM round. */
+	executeOnly: boolean;
 }
 
 interface StreamState {
@@ -42,7 +58,7 @@ interface StreamState {
 	pendingToolCallsMessage: any;
 	aborted: boolean;
 	streamingError: Error | null;
-	lastToolCallResults?: Array<{ toolCallId: string; chatTool: ChatTool; chatToolResult: object }>;
+	lastToolCallResults?: Array<ToolCallResult>;
 }
 
 /**
@@ -61,7 +77,7 @@ export class LlmProcessor {
 	private resolveSocket(): SessionSocket {
 		if (this.config.getSocket) return this.config.getSocket();
 		this.fallbackSocket ??= new SessionSocket({
-			apiServer: this.config.apiServer,
+			apiServer: resolveApiServer(this.config.apiServer),
 			sessionId: this.config.sessionId
 		});
 		return this.fallbackSocket;
@@ -73,7 +89,8 @@ export class LlmProcessor {
 	 * A no-op when `getSocket` was supplied (the caller — e.g. {@link Session} —
 	 * owns and closes that socket). Standalone constructions that omit `getSocket`
 	 * should call this when done so the fallback WebSocket is released rather than
-	 * lingering until page unload.
+	 * lingering until page unload. A turn still streaming ends with an `error`
+	 * chunk (`code: 'ws_disposed'`); a later turn opens a new connection.
 	 */
 	dispose(): void {
 		this.fallbackSocket?.close();
@@ -163,6 +180,8 @@ export class LlmProcessor {
 				return;
 			}
 
+			// The latency node (when Session traces this call) times the first round only.
+			let firstRound = true;
 			while (true) {
 				if (options.signal?.aborted) {
 					if (state.allChunks.length > 0) {
@@ -182,6 +201,10 @@ export class LlmProcessor {
 					tools: tools as Array<Record<string, unknown>>,
 					...(options.signal && { signal: options.signal })
 				});
+				if (firstRound) {
+					firstRound = false;
+					takeSpan(options)?.bind(wsStream.id);
+				}
 
 				state.streamingError = null;
 				yield* this.parseWsStream(wsStream, state, options);
@@ -209,7 +232,7 @@ export class LlmProcessor {
 					const predicate1 =
 						toolCallResults.length > 0 &&
 						state.pendingToolCallsMessage.tool_calls.length !== toolCallResults.length;
-					const predicate2 = toolCallResults.some((value) => !value.chatTool.executeOnly);
+					const predicate2 = toolCallResults.some((value) => !value.executeOnly);
 					if (predicate1 || predicate2) {
 						toolRoundCount++;
 						if (toolRoundCount >= MAX_TOOL_ROUNDS) {
@@ -366,12 +389,15 @@ export class LlmProcessor {
 			return null;
 		};
 
-		const runTools: Array<
-			Promise<{ toolCallId: string; chatTool: ChatTool; chatToolResult: object }>
-		> = [];
+		const agentDecides = (await this.config.isInteractiveAgentSession?.()) ?? false;
+		const runTools: Array<Promise<ToolCallResult>> = [];
 		for (const toolCallMessage of state.pendingToolCallsMessage.tool_calls) {
 			const chatTool = getTool(toolCallMessage.function.name);
 			if (chatTool == null) continue;
+			// On an interactive agent session the server's per-call decision wins.
+			const serverFlag: unknown = toolCallMessage.execute_only;
+			const executeOnly: boolean =
+				agentDecides && typeof serverFlag === 'boolean' ? serverFlag : chatTool.executeOnly;
 
 			runTools.push(
 				(async () => {
@@ -382,13 +408,15 @@ export class LlmProcessor {
 						return {
 							toolCallId: toolCallMessage.id,
 							chatTool: chatTool,
-							chatToolResult: chatToolResult
+							chatToolResult: chatToolResult,
+							executeOnly
 						};
 					} catch (e) {
 						return {
 							toolCallId: toolCallMessage.id,
 							chatTool: chatTool,
-							chatToolResult: { error: (e as Error).message }
+							chatToolResult: { error: (e as Error).message },
+							executeOnly
 						};
 					}
 				})()

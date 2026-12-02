@@ -39,6 +39,7 @@ export default function LiveChat() {
 	const sessionIdRef = useRef('');
 	const apiServerRef = useRef('');
 	const unsubscribesRef = useRef<Array<() => void>>([]);
+	const replyRef = useRef(new AbortController());
 
 	const available = chatStates.size === 0;
 	const recording = chatStates.has(ChatState.RECORDING);
@@ -155,6 +156,10 @@ export default function LiveChat() {
 	}, []);
 
 	function onStopSpeechClicked() {
+		// clearBuffer() stops only what the avatar is already saying. Aborting the
+		// reply also ends the LLM stream and drops the sentences still queued here.
+		replyRef.current.abort();
+		replyRef.current = new AbortController();
 		sessionRef.current?.clearBuffer();
 	}
 
@@ -165,17 +170,16 @@ export default function LiveChat() {
 		void processComplete(message);
 	}
 
-	async function synthesizeChunk(currentSession: Session, chunk: string) {
+	async function synthesizeChunk(currentSession: Session, chunk: string, signal: AbortSignal) {
+		if (signal.aborted) return;
 		const audioBlob = await currentSession.processTTS(chunk);
+		if (signal.aborted) return;
 		if (!audioBlob) {
 			console.warn('TTS returned no audio for chunk');
 			return;
 		}
-		// processTTS returns the raw TTS bytes (no resample by default), so the
-		// blob may be MP3 or WAV depending on what the TTS provider produced.
-		// Hardcoding 'wav' makes the server reject/mis-decode MP3 payloads and
-		// can destabilize the WebRTC session.
-		await currentSession.processSTF(audioBlob, audioBlob.type, chunk);
+		// The blob may be MP3 or WAV; processSTF detects the container from the bytes.
+		await currentSession.processSTF(audioBlob, chunk);
 	}
 
 	/** Sequential: collects all LLM chunks first, then runs TTS/STF one by one. Simpler flow, useful for debugging. */
@@ -186,7 +190,8 @@ export default function LiveChat() {
 		try {
 			setChatLog((prev) => [...prev, { text, isUser: true, timestamp: new Date() }]);
 
-			const llmGenerator = currentSession.processLLM({ message: text });
+			const signal = replyRef.current.signal;
+			const llmGenerator = currentSession.processLLM({ message: text, signal });
 			const messageChunks: string[] = [];
 			let finished = false;
 
@@ -212,7 +217,7 @@ export default function LiveChat() {
 
 			for (const c of messageChunks) {
 				if (c.trim().length === 0) continue;
-				await synthesizeChunk(currentSession, c);
+				await synthesizeChunk(currentSession, c, signal);
 			}
 		} catch (error) {
 			console.error('processComplete error:', error);
@@ -227,7 +232,8 @@ export default function LiveChat() {
 		try {
 			setChatLog((prev) => [...prev, { text, isUser: true, timestamp: new Date() }]);
 
-			const llmGenerator = currentSession.processLLM({ message: text });
+			const signal = replyRef.current.signal;
+			const llmGenerator = currentSession.processLLM({ message: text, signal });
 			const messageChunks: string[] = [];
 			let queue = Promise.resolve();
 			let finished = false;
@@ -241,7 +247,7 @@ export default function LiveChat() {
 
 					for (const c of newChunks) {
 						if (c.trim().length === 0) continue;
-						queue = queue.then(() => synthesizeChunk(currentSession, c));
+						queue = queue.then(() => synthesizeChunk(currentSession, c, signal));
 					}
 				} else if (chunk.type === 'error') {
 					console.error('LLM error:', chunk.error);

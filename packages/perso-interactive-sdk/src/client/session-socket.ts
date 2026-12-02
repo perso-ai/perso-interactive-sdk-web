@@ -37,6 +37,13 @@ export interface SessionSocketOptions {
 	maxBufferedBytes?: number;
 	/** Bound on the `session.ready` handshake; defaults to 15 s. */
 	handshakeTimeoutMs?: number;
+	/** Internal latency probe: told each request id on send and on every received frame. */
+	observer?: SessionSocketObserver;
+}
+
+export interface SessionSocketObserver {
+	onSend(id: string): void;
+	onFrame(id: string): void;
 }
 
 export interface SessionSocketClose {
@@ -68,6 +75,7 @@ export class SessionSocket {
 	private readonly WebSocketImpl: typeof WebSocket | undefined;
 	private readonly maxBufferedBytes: number;
 	private readonly handshakeTimeoutMs: number;
+	private readonly observer: SessionSocketObserver | undefined;
 
 	private ws: WebSocket | null = null;
 	private opening: Promise<void> | null = null;
@@ -97,6 +105,7 @@ export class SessionSocket {
 			options.webSocketImpl ?? (globalThis as { WebSocket?: typeof WebSocket }).WebSocket;
 		this.maxBufferedBytes = options.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES;
 		this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+		this.observer = options.observer;
 	}
 
 	/** Whether the handshake has completed and the socket is usable. */
@@ -239,6 +248,7 @@ export class SessionSocket {
 					}
 				}
 
+				if (frame.id !== undefined) this.observe(() => this.observer?.onFrame(frame.id!));
 				this.dispatch(frame);
 			};
 
@@ -276,12 +286,21 @@ export class SessionSocket {
 	/**
 	 * Sends one envelope.
 	 *
-	 * @throws SessionSocketError if the socket is not connected, or if queued
-	 *   data has exceeded the backpressure ceiling. Audio is never dropped to
+	 * @throws SessionSocketError with `ws_disposed` once {@link close} ran, if
+	 *   the socket is not connected, or if queued data has exceeded the
+	 *   backpressure ceiling. Audio is never dropped to
 	 *   relieve pressure — a silently truncated stream produces a wrong
 	 *   transcript with no signal, so the caller is told instead.
 	 */
 	send(type: string, id: string | undefined, payload: object): void {
+		// A caller already past ensureOpen() (an LLM tool round) reads this as the
+		// stop it is, not as a connection that is still coming.
+		if (this.disposed) {
+			throw new SessionSocketError(
+				SESSION_SOCKET_CODE.DISPOSED,
+				`Cannot send ${type}: socket has been closed`
+			);
+		}
 		const ws = this.ws;
 		if (!ws || !this.ready) {
 			throw new SessionSocketError(
@@ -299,6 +318,16 @@ export class SessionSocket {
 		}
 
 		ws.send(JSON.stringify({ type, ...(id !== undefined && { id }), payload }));
+		if (id !== undefined) this.observe(() => this.observer?.onSend(id));
+	}
+
+	/** Runs an observer callback without letting it disturb the transport. */
+	private observe(fn: () => void): void {
+		try {
+			fn();
+		} catch {
+			// The observer is a diagnostic; a fault there must not drop a frame.
+		}
 	}
 
 	/** Subscribes to a frame type. Returns an unsubscribe function. */
@@ -338,6 +367,9 @@ export class SessionSocket {
 
 	/** Closes the socket permanently. Further {@link ensureOpen} calls reject. */
 	close(): void {
+		// Final the first time: a second call has nothing to settle and must not
+		// tell listeners again.
+		if (this.disposed) return;
 		this.disposed = true;
 		this.ready = false;
 		const ws = this.ws;
@@ -361,6 +393,10 @@ export class SessionSocket {
 		} catch {
 			// Closing an already-closed socket is not an error worth surfacing.
 		}
+
+		// onclose no longer reaches listeners (see above), so tell them here:
+		// requests still waiting on a frame would otherwise sit out their timeouts.
+		this.notifyClosed({ code: SESSION_SOCKET_CODE.DISPOSED, reason: 'closed by client' });
 	}
 
 	private dispatch(frame: WsEnvelope): void {

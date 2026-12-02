@@ -287,8 +287,12 @@ async function example_stt_realtimePushToTalk(session: Session) {
  * Echo handling: with an always-open microphone the avatar's own voice can be
  * picked up and transcribed as user speech. The SDK guards against this on two
  * levels — it requests echo cancellation from the browser, and it discards a
- * committed utterance that closely matches what the avatar just spoke. Discarded
- * utterances never reach the for-await loop, so no handling is needed on your side.
+ * committed utterance that closely matches one of the last three lines the avatar
+ * spoke through processTTSTF(). Discarded utterances never reach the for-await
+ * loop. Utterances shorter than three words are never discarded; words are
+ * counted by spaces, so Japanese or Chinese text without spaces never is. Speech
+ * sent with processSTF() is not compared: if you answer through processTTS() ->
+ * processSTF(), rely on the browser's echo cancellation or headphones.
  */
 async function example_stt_handsFreeConversation(session: Session) {
 	const endButton = document.querySelector('button')!;
@@ -307,10 +311,15 @@ async function example_stt_handsFreeConversation(session: Session) {
 		}
 		if (event.type === 'utterance') {
 			// utterance.normalizedText has spoken numbers/units written out, e.g. "23"
-			const forLlm = event.normalizedText || event.text;
+			const forLlm = (event.normalizedText || event.text).trim();
 			console.log(`utterance #${event.seq}:`, event.text);
+			if (forLlm.length === 0) continue; // processLLM() throws on ''
 
 			for await (const chunk of session.processLLM({ message: forLlm })) {
+				if (chunk.type === 'error') {
+					console.error('LLM error:', chunk.error); // not reported to setErrorHandler()
+					break;
+				}
 				if (chunk.type === 'message' && chunk.finish) {
 					session.processTTSTF(chunk.message);
 				}

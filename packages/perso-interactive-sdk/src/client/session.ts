@@ -1,13 +1,10 @@
 import {
 	ApiError,
-	LLMError,
-	LLMStreamingResponseError,
 	SessionSocketError,
 	STFError,
 	STTError,
 	sttStreamError,
 	TTSError,
-	TTSDecodeError,
 	TTSNotStreamableError,
 	ttsStreamError
 } from '../shared/error';
@@ -36,6 +33,7 @@ import type {
 	TTSType
 } from '../shared/types';
 import { getClientInfo } from './client-info';
+import { listenVadEvents, readVadOptions } from './experimental-vad';
 import { LlmProcessor } from './llm';
 import {
 	type Chat,
@@ -56,13 +54,13 @@ import {
 } from './realtime-stt';
 import { SttRequest } from './stt-ws';
 import { TtsRequest } from './tts-ws';
+import { attachSpan, releaseSpan, Tracer, type TraceSpan } from './trace/tracer';
+import { audioLevelReader, SpeechOnsetDetector } from './trace/speech-onset';
 import { SESSION_SOCKET_CODE, STT_ERROR_CODE, TTS_ERROR_CODE } from '../shared/ws-protocol';
 import {
 	Perso,
 	type ControlErrorMessage,
-	type STFMessage,
-	type STTErrorMessage,
-	type STTMessage
+	type STFMessage
 } from './perso';
 import { STF_STREAM_SAMPLE_RATE, StfStream } from './stf-stream';
 
@@ -99,13 +97,42 @@ function toPcmIterator(
 	return (source as AsyncIterable<StfPcmChunk>)[Symbol.asyncIterator]();
 }
 
+/**
+ * Tells the caller's live source to stop. Its own cleanup may fail, typically
+ * an app generator's `finally` throwing. That failure belongs to the app's code,
+ * not the session: reporting it through the error handler would blame the SDK,
+ * and leaving it unhandled does the same in the browser. The call's outcome is
+ * already decided, so it is dropped. Calling `return()` inside `.then()` also
+ * catches a synchronous throw, which would otherwise escape into the caller's
+ * `finally` and replace the turn's result; the job is still queued before
+ * `processSTF()` settles, so cleanup starts before the caller resumes.
+ */
+function releaseSource(source: AsyncIterator<StfPcmChunk>): void {
+	Promise.resolve()
+		.then(() => source.return?.())
+		.catch(() => undefined);
+}
+
 /** Raced against `source.next()`, so a cancelled turn cannot hang on a silent source. */
 const TURN_FINISHED = Symbol('stf-turn-finished');
 
 /**
- * Narrows an `output_format` to the PCM variants the session WebSocket
- * (`tts.request`) can carry, or `undefined` for a format only the one-shot
- * `/tts/` endpoint can produce.
+ * Barge-in state of one downstream call (processTTS/processStreamingTTS/
+ * processSTF). A later call cannot lift it, so a call interrupted during an
+ * await stays interrupted.
+ */
+interface CallCancel {
+	/** True once clearBuffer() or close() ran during the call, or the session is closed. */
+	stopped(): boolean;
+	/** Resolves on cancellation, so a pending await can be raced against it. */
+	readonly signal: Promise<void>;
+	/** Unregisters the hook once the call no longer needs it. */
+	release(): void;
+}
+
+/**
+ * Narrows an `output_format` to the PCM variants a streamable voice's
+ * `tts.request` can carry, or `undefined` for a format it cannot stream.
  */
 function asStreamingFormat(format: TTSOutputFormat): StreamingTTSOutputFormat | undefined {
 	return format === 'pcm' || format === 'pcm_24000' ? format : undefined;
@@ -114,6 +141,9 @@ function asStreamingFormat(format: TTSOutputFormat): StreamingTTSOutputFormat | 
 export { type Chat, ChatState, ChatTool };
 
 const HEARTBEAT_INTERVAL_MS = 5000;
+
+/** The file format `processTTS` asks for when none is named; the WS would default to PCM. */
+const DEFAULT_TTS_FILE_FORMAT: TTSOutputFormat = 'mp3_44100';
 
 /** A promise that rejects with the signal's reason once it aborts. */
 function rejectOnAbort(signal: AbortSignal): Promise<never> {
@@ -166,8 +196,6 @@ const ECHO_MIN_TOKENS = 3;
 export class Session {
 	private chatStatesHandler: EventTarget = new EventTarget();
 	private chatLogHandler: EventTarget = new EventTarget();
-	private sttEventHandler: EventTarget | null = null;
-
 	private errorHandler: EventTarget = new EventTarget();
 
 	private lastStfTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
@@ -177,18 +205,18 @@ export class Session {
 	/** Tail of the internal streaming-turn chain; see {@link enqueueStfTurn}. */
 	private stfTurnQueue: Promise<unknown> = Promise.resolve();
 	/**
-	 * Cancellation hooks of live turns in flight. A live turn that has not
-	 * received its first chunk has no stream to cancel through, so barge-in and
-	 * session close reach its pull loop here instead.
+	 * Cancellation hooks of downstream calls in flight; see {@link openCallCancel}.
+	 * clearBuffer() and close() fire every hook.
 	 */
-	private liveTurnCancels = new Set<() => void>();
+	private callCancels = new Set<() => void>();
 	private stfTotalDuration: number = 0;
 	private stfTimeoutStartTime: number = 0;
 
-	private messageHistory: Array<object> = [];
 	private chatLog: Array<Chat> = [];
 	private llmProcessor!: LlmProcessor;
 
+	/** Bumped by resetChatState(); see {@link releaseChatState}. */
+	private chatStateEpoch = 0;
 	private chatStateMap: Map<ChatState, number> = new Map([
 		[ChatState.RECORDING, 0],
 		[ChatState.LLM, 0],
@@ -202,11 +230,16 @@ export class Session {
 	private sttTimeoutAudioFile: File | null = null;
 
 	private socket: SessionSocket | null = null;
+	/** Set once by close(); no later call clears it. */
+	private closed = false;
 	/** A startProcessSTT() call is between its busy check and owning a recorder or stream. */
 	private sttStarting = false;
 	/** Ends the open startRealtimeSTT() cycle with an error; `null` when none is open. */
 	private realtimeSttAbort: ((error: STTError) => void) | null = null;
-	/** Read once per session; see {@link resolveSessionInfo}. */
+	/**
+	 * Read at creation and shared; a failed read is retried on the next call.
+	 * See {@link resolveSessionInfo}.
+	 */
 	private sessionInfoPromise: Promise<SessionInfo | null> | null = null;
 	/** Recently spoken assistant lines, newest last, for echo rejection. */
 	private spokenHistory: string[] = [];
@@ -214,9 +247,35 @@ export class Session {
 	private sttLanguage: string | undefined = undefined;
 
 	private heartbeatIntervalId: ReturnType<typeof setTimeout> | null = null;
+	/** Internal pipeline-latency log; see docs/designs/sdk-pipeline-latency-logging.md. */
+	private readonly tracer = new Tracer({
+		// The server limits event/create per session across all event types, so
+		// once the app sends its own logs the trace stays out of that quota.
+		send: (detail) =>
+			this.appLogsSent
+				? undefined
+				: PersoUtil.sessionEvent(this.apiServer, this.sessionId, SessionEvent.SESSION_LOG, detail)
+	});
+	private appLogsSent = false;
+	/** Times stf/ttstf nodes to the first audible speech on the remote audio track. */
+	private readonly speechOnset = new SpeechOnsetDetector(
+		audioLevelReader(() => this.perso?.pc),
+		() =>
+			(this.chatStateMap.get(ChatState.SPEAKING) ?? 0) > 0 || this.stfTurnsSending > 0
+	);
+	/**
+	 * processSTF turns between their first audio write and the end of the call,
+	 * which comes once `StfStream.end()` has handed the last frames to the data
+	 * channel's `send()`; the browser may still be transmitting them. The server
+	 * reports an STF turn's speech only after its stream ends, so SPEAKING stays
+	 * off while a turn is sent. This covers sending, not playback: until the
+	 * `stf` reply sets SPEAKING, neither guard is on. A Blob turn dequeued right
+	 * behind another writes its audio before that call's `finally`, so it still
+	 * counts the earlier turn and is not measured; a live turn awaits its source
+	 * first and is measured.
+	 */
+	private stfTurnsSending = 0;
 
-	private readonly legacyVoiceChatMode: boolean;
-	private readonly stream: MediaStream | null;
 	private readonly webSocketImpl: typeof WebSocket | undefined;
 
 	/**
@@ -226,44 +285,17 @@ export class Session {
 	 * @param perso Underlying Perso WebRTC controller.
 	 * @param clientTools Tools exposed to the LLM for function calling.
 	 * @param options Optional configuration.
-	 * @param options.stream Local audio stream for legacy bidirectional mode.
-	 * @param options.legacyVoiceChatMode Whether legacy voice chat mode is enabled.
 	 */
 	constructor(
-		/**
-		 * @deprecated Since 1.7.0 — direct property access will become private
-		 * in a future version. The server URL is internal wiring the session
-		 * already carries into every request.
-		 */
-		public apiServer: string,
-		/**
-		 * @deprecated Since 1.7.0 — use {@link getSessionId} instead. The
-		 * property will become private in a future version.
-		 */
-		public sessionId: string,
-		/**
-		 * @deprecated Since 1.7.0 — internal WebRTC controller. Reaching
-		 * through it couples callers to transport details that change without
-		 * notice (`session.perso.stf()` / `.sendFile()` are removed in 1.7.0
-		 * for this reason). Use the `Session` methods instead; the property
-		 * will become private in a future version.
-		 */
-		public perso: Perso | null,
-		/**
-		 * @deprecated Since 1.7.0 — pass tools to `createSession` instead of
-		 * mutating this array. The property will become private in a future
-		 * version.
-		 */
-		public clientTools: Array<ChatTool>,
+		private readonly apiServer: string,
+		private readonly sessionId: string,
+		private readonly perso: Perso | null,
+		clientTools: Array<ChatTool>,
 		options?: {
-			stream?: MediaStream;
-			legacyVoiceChatMode?: boolean;
 			/** Overridable for tests; defaults to the platform `WebSocket`. */
 			webSocketImpl?: typeof WebSocket;
 		}
 	) {
-		this.legacyVoiceChatMode = options?.legacyVoiceChatMode ?? false;
-		this.stream = options?.stream ?? null;
 		this.webSocketImpl = options?.webSocketImpl;
 		this.resetChatState();
 		// Started here rather than on first use: the row decides how STT records
@@ -276,11 +308,10 @@ export class Session {
 			sessionId,
 			clientTools,
 			getSocket: () => this.getSocket(),
+			isInteractiveAgentSession: async () =>
+				Boolean((await this.resolveSessionInfo())?.interactive_agent_config),
 			callbacks: {
-				onChatStateChange: (add, remove) => this.setChatState(add, remove),
-				onError: (error) => this.setError(error),
-				onChatLog: (message, isUser) => this.addMessageToChatLog(message, isUser),
-				onTTSTF: (message) => this.processTTSTFInternal(message)
+				onChatStateChange: (add, remove) => this.setChatState(add, remove)
 			}
 		});
 
@@ -327,32 +358,6 @@ export class Session {
 			}
 		});
 
-		perso.setMessageCallback('stt', (data: STTMessage) => {
-			this.setChatState(null, ChatState.ANALYZING);
-
-			if (this.sttEventHandler != null) {
-				this.sttEventHandler.dispatchEvent(
-					new CustomEvent('stt', {
-						detail: data.text
-					})
-				);
-			} else {
-				if (data.text === '') {
-					return;
-				}
-
-				// Deprecated on purpose: this is the legacy voice-chat path, whose
-				// contract is that a transcript with no registered handler is spoken
-				// back automatically. Both sides retire together.
-				this.processChat(data.text);
-			}
-		});
-
-		perso.setMessageCallback('stt-error', (data: STTErrorMessage) => {
-			void data;
-			this.setChatState(null, ChatState.ANALYZING);
-		});
-
 		perso.setMessageCallback('error', (data: ControlErrorMessage) => {
 			this.handleControlError(data);
 		});
@@ -394,49 +399,52 @@ export class Session {
 		);
 	}
 
-	private llmJob: Promise<any> | null = null;
-
-	/**
-	 * Sends a user utterance through Perso's internal LLM and speaks the result
-	 * while automatically updating history, chat logs, and chat states.
-	 * @param message User message to forward to the LLM.
-	 * @remarks
-	 * - Emits entries via `subscribeChatLog`.
-	 * - Updates all chat states published through `subscribeChatStates`.
-	 * - Maintains `messageHistory` for subsequent LLM calls.
-	 * @deprecated Use processLLM() -> processTTS() -> processSTF() instead. This
-	 *   call predates the step-controlled pipeline and exposes nothing between
-	 *   the steps: the LLM response cannot be read before it is spoken, your own
-	 *   audio cannot be substituted, and playback cannot start on the first TTS
-	 *   chunk. Behavior is unchanged for existing callers.
-	 */
-	async processChat(message: string) {
-		if (message.trim().length === 0) return;
-
-		this.pipelineSuppressed = false;
-		this.addMessageToChatLog(message, true);
-
-		this.llmJob = this.processChatInternal(message);
+	processLLM(options: ProcessLLMOptions): AsyncGenerator<LLMStreamChunk> {
+		return this.traceLLM(options);
 	}
 
-	processLLM(options: ProcessLLMOptions): AsyncGenerator<LLMStreamChunk> {
-		this.pipelineSuppressed = false;
-		return this.llmProcessor.processLLM(options);
+	/**
+	 * Passes the processor's stream through unchanged while timing it. The node
+	 * starts on the first pull, when the request actually goes out, and closes on
+	 * the first chunk of any kind, a `tool_call` included, so the tool handler
+	 * and later rounds fall outside this node's `firstMs` and get no node of
+	 * their own.
+	 *
+	 * `yield*` hands the caller's `next`/`throw`/`return` to the processor's own
+	 * generator, so a `throw()` still reaches its catch exactly as without tracing.
+	 */
+	private async *traceLLM(options: ProcessLLMOptions): AsyncGenerator<LLMStreamChunk> {
+		const span = this.tracer.begin('llm');
+		// The caller's own object goes through untouched: copying it (spread or
+		// Object.create) would change how its getters run. The cost is that two
+		// concurrent calls sharing one options object may swap or lose netMs.
+		attachSpan(options, span);
+		try {
+			yield* observeChunks(this.llmProcessor.processLLM(options), span);
+		} catch (error) {
+			span.fail('error');
+			throw error;
+		} finally {
+			// The processor takes the node when it builds the first request; an
+			// early exit never does, so release it here for reused options.
+			releaseSpan(options, span);
+			let aborted = false;
+			try {
+				aborted = options.signal?.aborted === true;
+			} catch {
+				// Tracing must not replace the call's own result with a getter's error.
+			}
+			if (aborted) span.fail('cancelled');
+			else span.skip();
+		}
 	}
 
 	getMessageHistory(): ReadonlyArray<object> {
 		return this.llmProcessor.getHistory();
 	}
 
-	/** @deprecated Use processTTSTF() with explicit history management instead. */
-	processCustomChat(message: string) {
-		if (message.trim().length === 0) return;
-
-		this.processTTSTFInternal(message);
-	}
-
 	/**
-	 * Sends an assistant message to the LLM history and triggers TTSTF playback.
+	 * Adds an assistant message to the chat log and triggers TTSTF playback.
 	 *
 	 * The text goes to the server over the WebRTC control channel (`ttstf`
 	 * frame); TTS synthesis, chunking, and lip-sync are the server pipeline's
@@ -446,14 +454,13 @@ export class Session {
 	processTTSTF(message: string) {
 		if (message.trim().length === 0) return;
 
-		this.pipelineSuppressed = false;
-		this.messageHistory.push({
-			role: 'assistant',
-			type: 'message',
-			content: message
-		});
 		this.addMessageToChatLog(message, false);
-		this.processTTSTFInternal(message);
+		const span = this.tracer.begin('ttstf');
+		const outcome = this.processTTSTFInternal(message);
+		// Only a frame that actually left can produce speech to wait for.
+		if (outcome === 'sent') this.speechOnset.watch(span);
+		else if (outcome === 'failed') span.fail('error');
+		else span.skip();
 	}
 
 	async transcribeAudio(audio: Blob | File, language?: string): Promise<string> {
@@ -500,50 +507,105 @@ export class Session {
 	 * transmitted, not that it has played. `clearBuffer()` cancels an open turn
 	 * and stops consuming a live source; the call then resolves, not rejects.
 	 *
+	 * A Blob's container is detected from the audio bytes, so no format is passed.
+	 *
 	 * @param audio Audio clip or live PCM source to lip-sync.
-	 * @param format Legacy format hint, ignored — a Blob's container is detected
-	 *   from the audio bytes. Kept so existing call sites keep compiling.
 	 * @param message Optional text caption echoed on the server's `stf` response.
 	 * @returns Resolves once the audio has been transmitted.
 	 * @throws STFError When a clip cannot be decoded or the turn fails.
+	 * @throws TypeError When called with three arguments, the removed 1.x
+	 *   `(audio, format, message)` form.
 	 */
-	async processSTF(audio: StfAudioSource, format?: string, message: string = ''): Promise<void> {
+	async processSTF(audio: StfAudioSource, message: string = ''): Promise<void> {
+		// A 1.x (audio, format, message) call would otherwise have its format
+		// echoed back as the caption. Only the three-argument form is caught: a
+		// two-argument 1.x format is indistinguishable from a caption such as an
+		// LLM fragment that is exactly "mp3".
+		if (arguments.length > 2) {
+			throw new TypeError(
+				'processSTF(audio, format, message) was removed in 2.0.0; call processSTF(audio, message). See "Migrating from 1.8.x".'
+			);
+		}
 		if (!this.perso) {
 			throw new Error('processSTF requires WebRTC (STF mode)');
 		}
-		void format;
-		this.pipelineSuppressed = false;
+		const span = this.tracer.begin('stf');
+		if (this.closed) {
+			// A stopped session ends a late call before decoding, as processTTS()
+			// does. Release a live source the way a cancelled live turn does, so the
+			// caller's producer is told to stop instead of being left running.
+			span.fail('cancelled');
+			if (!(audio instanceof Blob)) releaseSource(toPcmIterator(audio));
+			return;
+		}
+		// Speech is watched from the turn's first audio write, not from the call:
+		// a turn still queued or waiting on its source must not claim speech that
+		// another call produced. The node's clock still starts at the call.
+		let sent = false;
+		const onFirstAudio = () => {
+			sent = true;
+			// Watch first: the turn's own speech is not "earlier speech" to itself.
+			this.speechOnset.watch(span);
+			this.stfTurnsSending += 1;
+		};
+		const call = this.openCallCancel();
+		try {
+			await this.streamStf(audio, message, call, onFirstAudio);
+		} catch (error) {
+			span.fail('error');
+			throw error;
+		} finally {
+			if (sent) this.stfTurnsSending -= 1;
+			call.release();
+		}
+		// Nothing went out: a source with no audio. A barge-in during the call has
+		// already cancelled the node through clearBuffer().
+		if (!sent) span.skip();
+	}
+
+	private async streamStf(
+		audio: StfAudioSource,
+		message: string,
+		call: CallCancel,
+		onFirstAudio: () => void
+	): Promise<void> {
 		this.setChatState(ChatState.ANALYZING);
+		const epoch = this.chatStateEpoch;
 
 		if (audio instanceof Blob) {
 			try {
 				const pcm = await this.decodeForStf(audio);
-				if (this.pipelineSuppressed) {
-					this.setChatState(null, ChatState.ANALYZING);
+				if (call.stopped()) {
+					this.releaseChatState(ChatState.ANALYZING, epoch);
 					return;
 				}
-				await this.enqueueStfTurn(() => this.runStfStreamTurn(pcm, message));
+				await this.enqueueStfTurn(() =>
+					this.runStfStreamTurn(pcm, message, call, onFirstAudio)
+				);
 			} catch (error) {
-				this.setChatState(null, ChatState.ANALYZING);
+				this.releaseChatState(ChatState.ANALYZING, epoch);
 				throw error;
 			}
 			return;
 		}
 
-		const source = toPcmIterator(audio);
-		const progress = { delivered: false };
+		const progress = { delivered: false, onFirstAudio };
 		try {
-			await this.enqueueStfTurn(() => this.runLiveStfTurn(source, message, progress));
+			// Inside the try: a source that cannot be read at all (a ReadableStream
+			// already locked, an iterable whose iterator throws) must still give
+			// ANALYZING back.
+			const source = toPcmIterator(audio);
+			await this.enqueueStfTurn(() => this.runLiveStfTurn(source, message, progress, call));
 		} catch (error) {
 			// Once audio was delivered the server's stf response owns the state;
 			// with nothing delivered, no response is coming, so give it back.
 			if (!progress.delivered) {
-				this.setChatState(null, ChatState.ANALYZING);
+				this.releaseChatState(ChatState.ANALYZING, epoch);
 			}
 			throw error;
 		}
 		if (!progress.delivered) {
-			this.setChatState(null, ChatState.ANALYZING);
+			this.releaseChatState(ChatState.ANALYZING, epoch);
 		}
 	}
 
@@ -558,26 +620,27 @@ export class Session {
 	private async runLiveStfTurn(
 		source: AsyncIterator<StfPcmChunk>,
 		message: string,
-		progress: { delivered: boolean }
+		progress: { delivered: boolean; onFirstAudio?: () => void },
+		call: CallCancel
 	): Promise<void> {
 		let stream: StfStream | null = null;
 		let finishResolve!: () => void;
 		const finished = new Promise<typeof TURN_FINISHED>((resolve) => {
 			finishResolve = () => resolve(TURN_FINISHED);
 		});
-		// Registered for the whole turn: before the first chunk there is no
-		// stream for clearBuffer/close to cancel through, so they resolve the
-		// race here instead of leaving this loop hanging on a silent source.
-		this.liveTurnCancels.add(finishResolve);
+		// Before the first chunk there is no stream for clearBuffer/close to
+		// cancel through, so the call's cancellation resolves the race instead of
+		// leaving this loop hanging on a silent source.
+		void call.signal.then(finishResolve);
 
 		try {
 			while (true) {
-				if (this.pipelineSuppressed) return;
+				if (call.stopped()) return;
 
 				const item = await Promise.race([source.next(), finished]);
 				if (item === TURN_FINISHED) return;
 				if (item.done) break;
-				if (this.pipelineSuppressed) return;
+				if (call.stopped()) return;
 
 				stream ??= this.openStfTurn(message, finishResolve);
 				if (!stream.active) return;
@@ -591,6 +654,7 @@ export class Session {
 				} else {
 					stream.write(chunk);
 				}
+				if (!progress.delivered) progress.onFirstAudio?.();
 				progress.delivered = true;
 			}
 		} catch (error) {
@@ -603,8 +667,7 @@ export class Session {
 			}
 			throw error;
 		} finally {
-			this.liveTurnCancels.delete(finishResolve);
-			void source.return?.();
+			releaseSource(source);
 		}
 
 		if (stream === null || !stream.active) return;
@@ -627,8 +690,9 @@ export class Session {
 
 	/**
 	 * Serializes streaming turns: the control channel carries one STF turn at a
-	 * time, so overlapping `processSTF`/`processTTSTF` calls queue instead of
-	 * colliding on the `stream_busy` guard.
+	 * time, so overlapping `processSTF` calls queue instead of colliding on the
+	 * `stream_busy` guard. `processTTSTF` sends its frame directly and does not
+	 * queue here.
 	 */
 	private enqueueStfTurn<T>(task: () => Promise<T>): Promise<T> {
 		const run = this.stfTurnQueue.then(task, task);
@@ -647,13 +711,19 @@ export class Session {
 	 * via `clearBuffer`/`stopSession`) resolves quietly because the interruption
 	 * was requested, not suffered.
 	 */
-	private async runStfStreamTurn(pcm: Float32Array, message: string): Promise<void> {
+	private async runStfStreamTurn(
+		pcm: Float32Array,
+		message: string,
+		call: CallCancel,
+		onFirstAudio?: () => void
+	): Promise<void> {
 		// A turn dequeued after a barge-in or session close must not restart
 		// speech the user just cancelled (or write to a closing channel).
-		if (this.pipelineSuppressed) return;
+		if (call.stopped()) return;
 		const stream = this.openStfTurn(message);
 		try {
 			stream.writeFloat32(pcm);
+			onFirstAudio?.();
 			await stream.end();
 		} catch (error) {
 			if (error instanceof STFError && error.code === 'cancelled') {
@@ -697,21 +767,20 @@ export class Session {
 	/**
 	 * Synthesizes speech and resolves with the finished audio as one file.
 	 *
-	 * On a voice whose TTS type reports `streamable: true` the audio is streamed
-	 * over the session WebSocket (`tts.request`) and reassembled here, so
-	 * synthesis and transfer overlap and the clip is ready sooner. That is a
-	 * transport detail: the return value is a single Blob either way, and callers
-	 * need no branch for it. Use {@link processStreamingTTS} to consume the
-	 * chunks as they arrive instead.
+	 * On a voice whose TTS type reports `streamable: true` the clip comes back as
+	 * WAV; on any other voice it comes back in the requested format (MP3 by
+	 * default). The return type is a single Blob either way. Use
+	 * {@link processStreamingTTS} to consume the audio as it arrives instead.
 	 *
 	 * @param message Text to speak. Emoji are stripped and terminal punctuation is appended.
 	 * @param options.resample Whether to resample to the SDK target rate (16 kHz).
 	 * @param options.locale Optional locale override for the TTS voice.
-	 * @param options.output_format Audio format to request. Anything other than a
-	 *   PCM variant keeps the one-shot endpoint, which is the only one with
-	 *   containers.
-	 * @returns The audio, or `undefined` when the message has no speakable text or
-	 *   the request failed (reported through the error handler).
+	 * @param options.output_format Audio format to request. Defaults to MP3, or to
+	 *   WAV on a streamable voice. A streamable voice accepts only `pcm`/`pcm_24000`,
+	 *   so the server rejects any other format on one with a `TTSError`.
+	 * @returns The audio, or `undefined` when the message has no speakable text,
+	 *   the request failed (reported through the error handler), the turn was
+	 *   interrupted by `clearBuffer()`/`stopSession()`, or the session is closed.
 	 */
 	async processTTS(
 		message: string,
@@ -720,60 +789,154 @@ export class Session {
 		const { resample = false, locale, output_format } = options;
 		const filteredMessage = removeEmoji(message).trim();
 		if (filteredMessage.length === 0) return;
-		this.pipelineSuppressed = false;
+		const span = this.tracer.begin('tts');
 
 		const textForTTS = /[.?!]$/.test(filteredMessage) ? filteredMessage : filteredMessage + '.';
 
+		const call = this.openCallCancel();
 		this.setChatState(ChatState.TTS, null);
+		const epoch = this.chatStateEpoch;
 		try {
-			// A streamable voice without a container format is synthesized over the
-			// WebSocket (`tts.request`, PCM) and reassembled into the same WAV Blob.
-			// Container formats (mp3/wav) and non-streamable voices keep the one-shot
-			// `/tts/` endpoint — the WS transport is PCM-only, so routing them there
-			// would silently change the returned audio format.
-			if (await this.canStreamTTS(output_format)) {
-				return await this.collectTtsOverWs(textForTTS, locale, resample);
+			// Only a voice confirmed streamable streams PCM; everything else asks
+			// for a whole file. Combinations the server cannot serve come back as
+			// its own error rather than an SDK-side guess.
+			const streamable = (await this.resolveTtsType())?.streamable;
+			const pcmRequested =
+				output_format === undefined || asStreamingFormat(output_format) !== undefined;
+			const audio =
+				streamable === true && pcmRequested
+					? await this.collectTtsOverWs(textForTTS, locale, resample, call, span)
+					: await this.collectTtsFileOverWs(
+							textForTTS,
+							locale,
+							// The WS defaults to PCM; naming MP3 keeps the long-standing default.
+							output_format ?? DEFAULT_TTS_FILE_FORMAT,
+							resample,
+							call,
+							span
+						);
+			// A barge-in during the decode/resample after synthesis still interrupts
+			// the call: its audio belongs to the reply the user stopped.
+			if (call.stopped()) {
+				span.fail('cancelled');
+				return undefined;
 			}
-
-			const { audio } = await PersoUtil.makeTTS(this.apiServer, {
-				sessionId: this.sessionId,
-				text: textForTTS,
-				...(locale && { locale }),
-				...(output_format && { output_format })
-			});
-			if (this.pipelineSuppressed) return undefined;
-			return await decodeTTSAudio(audio, resample);
+			if (audio === undefined) span.fail('error');
+			else span.first();
+			return audio;
 		} catch (error) {
+			if (call.stopped()) {
+				span.fail('cancelled');
+				return undefined;
+			}
+			span.fail('error');
 			if (error instanceof TTSError) {
 				this.setError(error);
-			} else if (error instanceof ApiError || error instanceof TTSDecodeError) {
-				this.setError(new TTSError(error));
 			} else if (error instanceof SessionSocketError) {
 				// The WS transport is internal; a socket that will not open is still a
-				// TTS failure, reported exactly as a one-shot /tts/ failure was.
+				// TTS failure.
 				this.setError(ttsStreamError({ reason: error.message, code: error.code }));
 			} else {
 				this.setError(error instanceof Error ? error : new Error(String(error)));
 			}
 		} finally {
-			this.setChatState(null, ChatState.TTS);
+			call.release();
+			this.releaseChatState(ChatState.TTS, epoch);
 		}
 	}
 
 	/**
-	 * Whether {@link processTTS} may stream over the session WebSocket for this call.
+	 * Runs one `tts.request` to completion, handing each chunk's bytes to `onAudio`.
 	 *
-	 * Requires an explicit `streamable: true` — the opposite default from
-	 * {@link assertTtsStreamable}, and deliberately so: here the one-shot
-	 * endpoint is a working alternative rather than a dead end, so an
-	 * unanswered question keeps the transport already known to work.
+	 * Barge-in or a session stop during the call cancels the request and
+	 * resolves `false`; other failures propagate to `processTTS`.
 	 */
-	private async canStreamTTS(output_format?: TTSOutputFormat): Promise<boolean> {
-		// The WS transport is PCM-only: a caller who named a container gets the
-		// endpoint that has them.
-		if (output_format !== undefined && asStreamingFormat(output_format) === undefined) return false;
+	private async drainTtsOverWs(
+		text: string,
+		locale: string | undefined,
+		outputFormat: TTSOutputFormat,
+		onAudio: (bytes: Uint8Array) => void,
+		call: CallCancel,
+		span: TraceSpan
+	): Promise<boolean> {
+		// A stopped session, or clearBuffer() during setup: after a stop the
+		// closed socket would reject, turning a quiet stop into a TTS error.
+		if (call.stopped()) return false;
+		const socket = this.getSocket();
+		try {
+			// Raced so a barge-in settles the call now, not when the handshake ends.
+			await Promise.race([socket.ensureOpen(), call.signal]);
+		} catch (error) {
+			// A stop disposes the opening socket; that is not a TTS failure.
+			if (call.stopped()) return false;
+			throw error;
+		}
+		if (call.stopped()) return false;
 
-		return (await this.resolveTtsType())?.streamable === true;
+		const request = new TtsRequest({
+			socket,
+			text,
+			...(locale && { locale }),
+			outputFormat,
+			onChunk: ({ audioB64 }) => {
+				// A call interrupted by barge-in has to stop synthesis too. cancel() is
+				// idempotent, so calling it again for each later chunk is harmless.
+				if (call.stopped()) {
+					request.cancel();
+					return;
+				}
+				onAudio(new Uint8Array(base64ToArrayBuffer(audioB64)));
+			}
+		});
+
+		span.bind(request.id);
+		this.activeTtsRequests.add(request);
+		try {
+			await request.send();
+		} catch (error) {
+			// A cancel we issued for barge-in is not a failure.
+			if (
+				call.stopped() ||
+				(error instanceof TTSError && error.code === TTS_ERROR_CODE.CANCELLED)
+			) {
+				return false;
+			}
+			throw error;
+		} finally {
+			this.activeTtsRequests.delete(request);
+		}
+
+		return !call.stopped();
+	}
+
+	/**
+	 * Reassembles a non-streamable voice's file, which the server synthesizes
+	 * whole and then splits into chunks at arbitrary byte offsets.
+	 */
+	private async collectTtsFileOverWs(
+		text: string,
+		locale: string | undefined,
+		outputFormat: TTSOutputFormat,
+		resample: boolean,
+		call: CallCancel,
+		span: TraceSpan
+	): Promise<Blob | undefined> {
+		const parts: Uint8Array[] = [];
+		let byteCount = 0;
+		const onAudio = (bytes: Uint8Array) => {
+			parts.push(bytes);
+			byteCount += bytes.length;
+		};
+		const completed = await this.drainTtsOverWs(text, locale, outputFormat, onAudio, call, span);
+		if (!completed) return undefined;
+
+		const file = new Uint8Array(byteCount);
+		let offset = 0;
+		for (const part of parts) {
+			file.set(part, offset);
+			offset += part.length;
+		}
+		return await decodeTTSAudio(file.buffer, resample);
 	}
 
 	/**
@@ -781,58 +944,27 @@ export class Session {
 	 * the single WAV file {@link processTTS} returns.
 	 *
 	 * The rate and channel count come from the SDK's constants — the frames carry
-	 * PCM at {@link STREAMING_TTS_SAMPLE_RATE}. Barge-in (`pipelineSuppressed`)
-	 * cancels the request and resolves to `undefined`; other failures propagate to
-	 * `processTTS`, which reports them exactly as it reports one-shot failures.
+	 * PCM at {@link STREAMING_TTS_SAMPLE_RATE}.
 	 */
 	private async collectTtsOverWs(
 		text: string,
 		locale: string | undefined,
-		resample: boolean
+		resample: boolean,
+		call: CallCancel,
+		span: TraceSpan
 	): Promise<Blob | undefined> {
-		const socket = this.getSocket();
-		await socket.ensureOpen();
-
 		const decoder = new PcmStreamDecoder();
 		const blocks: Float32Array[] = [];
 		let sampleCount = 0;
 
-		const request = new TtsRequest({
-			socket,
-			text,
-			...(locale && { locale }),
-			outputFormat: 'pcm_24000',
-			onChunk: ({ audioB64 }) => {
-				// A turn abandoned by barge-in has to stop synthesis too. cancel() is
-				// idempotent, so a repeated suppressed chunk is harmless.
-				if (this.pipelineSuppressed) {
-					request.cancel();
-					return;
-				}
-				const samples = decoder.decode(new Uint8Array(base64ToArrayBuffer(audioB64)));
-				if (samples.length === 0) return;
-				blocks.push(samples);
-				sampleCount += samples.length;
-			}
-		});
-
-		this.activeTtsRequests.add(request);
-		try {
-			await request.send();
-		} catch (error) {
-			// A cancel we issued for barge-in is not a failure.
-			if (
-				this.pipelineSuppressed ||
-				(error instanceof TTSError && error.code === TTS_ERROR_CODE.CANCELLED)
-			) {
-				return undefined;
-			}
-			throw error;
-		} finally {
-			this.activeTtsRequests.delete(request);
-		}
-
-		if (this.pipelineSuppressed) return undefined;
+		const onAudio = (bytes: Uint8Array) => {
+			const samples = decoder.decode(bytes);
+			if (samples.length === 0) return;
+			blocks.push(samples);
+			sampleCount += samples.length;
+		};
+		const completed = await this.drainTtsOverWs(text, locale, 'pcm_24000', onAudio, call, span);
+		if (!completed) return undefined;
 
 		let samples: Float32Array = new Float32Array(sampleCount);
 		let offset = 0;
@@ -879,12 +1011,18 @@ export class Session {
 	 * @param options.locale Optional locale override for the TTS voice.
 	 * @param options.output_format PCM variant to request. Accepted for source
 	 *   compatibility; the session WebSocket always carries `pcm_24000`.
-	 * @returns The stream, or `undefined` when the message has no speakable text
-	 *   or the request was rejected (reported through the error handler).
-	 * @throws TTSNotStreamableError When the session's TTS type reports
-	 *   `streamable: false`. Unlike a request failure this rejects rather than
-	 *   resolving with `undefined`: no retry or error handler can make this
-	 *   session stream, so the caller has to change transport.
+	 * @returns The stream, or `undefined` when the message has no speakable text,
+	 *   the streaming connection could not be opened (reported through the
+	 *   error handler), or the call was interrupted by `clearBuffer()`/
+	 *   `stopSession()` before the stream opened (not reported). A request the server rejects is reported through the
+	 *   error handler and thrown during iteration as a `TTSError`.
+	 * @throws TTSNotStreamableError When the session row does not confirm
+	 *   `tts_type.streamable: true` (`streamable` false, null or absent; no
+	 *   `tts_type`; or a row that could not be read). Unlike a connection
+	 *   failure, this rejects rather than resolving with `undefined`. Except
+	 *   when the row could not be read (transient; the next call reads it
+	 *   again), this is a session setup error: create the session with a
+	 *   streamable `tts_type`.
 	 */
 	async processStreamingTTS(
 		message: string,
@@ -894,20 +1032,62 @@ export class Session {
 		const filteredMessage = removeEmoji(message).trim();
 		if (filteredMessage.length === 0) return;
 
-		await this.assertTtsStreamable();
-		this.pipelineSuppressed = false;
+		const span = this.tracer.begin('tts');
+		const call = this.openCallCancel();
+		let stream: StreamingTTSStream | undefined;
+		try {
+			stream = await this.openStreamingTts(filteredMessage, locale, call, span);
+			return stream;
+		} finally {
+			// An open stream keeps the hook until it ends; see wrapStreamingTtsWs.
+			if (stream === undefined) call.release();
+		}
+	}
+
+	private async openStreamingTts(
+		filteredMessage: string,
+		locale: string | undefined,
+		call: CallCancel,
+		span: TraceSpan
+	): Promise<StreamingTTSStream | undefined> {
+		try {
+			await this.assertTtsStreamable();
+		} catch (error) {
+			// An interrupted call resolves quietly, whatever the row said.
+			if (call.stopped()) {
+				span.fail('cancelled');
+				return undefined;
+			}
+			span.fail('error');
+			throw error;
+		}
+		// A stop or barge-in during the row read: after a stop the closed socket
+		// would reject, turning a quiet stop into a TTS error.
+		if (call.stopped()) {
+			span.fail('cancelled');
+			return undefined;
+		}
 
 		const textForTTS = /[.?!]$/.test(filteredMessage) ? filteredMessage : filteredMessage + '.';
 
 		// `output_format` is accepted for source compatibility; the WS transport
 		// carries pcm_24000 only, which is the rate the stream already reported.
 		this.setChatState(ChatState.TTS, null);
+		const epoch = this.chatStateEpoch;
 		try {
-			await this.getSocket().ensureOpen();
+			// Raced so a barge-in settles the call now, not when the handshake ends.
+			await Promise.race([this.getSocket().ensureOpen(), call.signal]);
 		} catch (error) {
 			// The state is released here rather than in a `finally`: on success it
 			// has to outlive this method and travel with the stream.
-			this.setChatState(null, ChatState.TTS);
+			this.releaseChatState(ChatState.TTS, epoch);
+			// A stop disposes the opening socket; neither a stop nor a barge-in is a
+			// TTS failure.
+			if (call.stopped()) {
+				span.fail('cancelled');
+				return undefined;
+			}
+			span.fail('error');
 			// The WS transport is internal; a socket that will not open is still a TTS
 			// failure, surfaced as TTSError so `instanceof TTSError` keeps working.
 			// ensureOpen() only rejects with SessionSocketError today; anything else is
@@ -920,8 +1100,13 @@ export class Session {
 			);
 			return undefined;
 		}
+		if (call.stopped()) {
+			this.releaseChatState(ChatState.TTS, epoch);
+			span.fail('cancelled');
+			return undefined;
+		}
 
-		return this.wrapStreamingTtsWs(textForTTS, locale);
+		return this.wrapStreamingTtsWs(textForTTS, locale, call, epoch, span);
 	}
 
 	/**
@@ -968,7 +1153,13 @@ export class Session {
 	 * propagated to whoever is iterating. A client cancel ends the stream cleanly
 	 * with no further chunks. The socket must already be open.
 	 */
-	private wrapStreamingTtsWs(text: string, locale: string | undefined): StreamingTTSStream {
+	private wrapStreamingTtsWs(
+		text: string,
+		locale: string | undefined,
+		call: CallCancel,
+		stateEpoch: number,
+		span: TraceSpan
+	): StreamingTTSStream {
 		const socket = this.getSocket();
 
 		const queue: Uint8Array[] = [];
@@ -988,7 +1179,8 @@ export class Session {
 		const finish = () => {
 			if (finished) return;
 			finished = true;
-			this.setChatState(null, ChatState.TTS);
+			call.release();
+			this.releaseChatState(ChatState.TTS, stateEpoch);
 		};
 
 		const request = new TtsRequest({
@@ -998,28 +1190,34 @@ export class Session {
 			outputFormat: 'pcm_24000',
 			onChunk: ({ audioB64 }) => {
 				if (cancelled) return;
-				// A barge-in (`clearBuffer`) suppresses the pipeline without the
+				// A barge-in (`clearBuffer`) interrupts this call without the
 				// consumer calling the stream's cancel(); stop synthesis server-side
 				// too, or the server keeps producing frames that pile into an unread
 				// queue. cancel() is idempotent, matching collectTtsOverWs.
-				if (this.pipelineSuppressed) {
+				if (call.stopped()) {
+					span.fail('cancelled');
 					request.cancel();
 					return;
 				}
 				queue.push(new Uint8Array(base64ToArrayBuffer(audioB64)));
+				span.first();
 				notify();
 			}
 		});
 
+		span.bind(request.id);
 		this.activeTtsRequests.add(request);
 		request.send().then(
 			() => {
 				this.activeTtsRequests.delete(request);
+				// Finished without a single chunk: nothing to time.
+				span.skip();
 				done = true;
 				notify();
 			},
 			(error: unknown) => {
 				this.activeTtsRequests.delete(request);
+				span.fail(cancelled || call.stopped() ? 'cancelled' : 'error');
 				failure =
 					error instanceof TTSError
 						? error
@@ -1029,7 +1227,7 @@ export class Session {
 			}
 		);
 
-		const shouldStop = () => cancelled || this.pipelineSuppressed;
+		const shouldStop = () => cancelled || call.stopped();
 		const reportError = (error: TTSError) => this.setError(error);
 
 		return {
@@ -1038,6 +1236,7 @@ export class Session {
 			cancel: async () => {
 				if (cancelled) return;
 				cancelled = true;
+				span.fail('cancelled');
 				request.cancel();
 				done = true;
 				notify();
@@ -1070,52 +1269,15 @@ export class Session {
 	}
 
 	/**
-	 * Triggers the recording state and instructs Perso to buffer microphone
-	 * audio for speech-to-text.
-	 *
-	 * In legacy mode this sends a `record-start` DataChannel message to the
-	 * server which begins buffering the bidirectional audio stream.
-	 *
-	 * @returns Result of `perso.recordStart()`.
-	 * @deprecated Use startProcessSTT() instead. Legacy voice chat mode will be removed in a future version.
-	 */
-	startVoiceChat() {
-		if (!this.perso) {
-			throw new Error('startVoiceChat requires WebRTC (STF mode)');
-		}
-		this.pipelineSuppressed = false;
-		this.setChatState(ChatState.RECORDING);
-		return this.perso.recordStart();
-	}
-
-	/**
-	 * Stops the microphone capture, transitions the UI to analyzing, and sends
-	 * the buffered audio to STT.
-	 *
-	 * In legacy mode this sends a `record-end-stt` DataChannel message.  The
-	 * server responds with a `"stt"` message which is handled by the
-	 * `setMessageCallback("stt")` listener in the constructor, triggering
-	 * `processChat` automatically.
-	 *
-	 * @deprecated Use stopProcessSTT() instead. Legacy voice chat mode will be removed in a future version.
-	 */
-	stopVoiceChat() {
-		if (!this.perso) {
-			throw new Error('stopVoiceChat requires WebRTC (STF mode)');
-		}
-		this.setChatState(ChatState.ANALYZING, ChatState.RECORDING);
-		this.perso.recordEndStt();
-	}
-
-	/**
-	 * Reads the session row once and shares it.
+	 * Reads the session row at creation and shares it; a failed read is retried
+	 * on the next call.
 	 *
 	 * Two decisions the caller never makes need this row — how STT wants audio
 	 * delivered, and whether TTS can stream — and both are fixed for the
-	 * session's lifetime, so one lookup serves every call. A failure resolves to
-	 * `null` rather than rejecting: each caller has a defined behavior for
-	 * "unknown", and none of them should gain a new way to fail because a
-	 * metadata GET blipped.
+	 * session's lifetime, so one successful lookup serves every call. A failure
+	 * resolves to `null` rather than rejecting: each caller has a defined
+	 * behavior for "unknown", and none of them should gain a new way to fail
+	 * because a metadata GET blipped.
 	 */
 	private resolveSessionInfo(): Promise<SessionInfo | null> {
 		this.sessionInfoPromise ??= PersoUtil.getSessionInfo(this.apiServer, this.sessionId).catch(
@@ -1153,6 +1315,10 @@ export class Session {
 		this.socket ??= new SessionSocket({
 			apiServer: this.apiServer,
 			sessionId: this.sessionId,
+			observer: {
+				onSend: (id) => this.tracer.markSent(id),
+				onFrame: (id) => this.tracer.markFrame(id)
+			},
 			...(this.webSocketImpl && { webSocketImpl: this.webSocketImpl })
 		});
 		return this.socket;
@@ -1164,7 +1330,11 @@ export class Session {
 	 * rejects with {@link STTError} on failure. The socket is opened on demand and
 	 * kept for the session's lifetime, as the streaming STT path already does.
 	 */
-	private async transcribeOverSocket(audio: Blob, language?: string): Promise<string> {
+	private async transcribeOverSocket(
+		audio: Blob,
+		language?: string,
+		span?: TraceSpan
+	): Promise<string> {
 		const bytes = new Uint8Array(await blobToArrayBuffer(audio));
 		const socket = this.getSocket();
 		try {
@@ -1185,6 +1355,7 @@ export class Session {
 			mime: audio.type || 'audio/wav',
 			...(language && { language })
 		});
+		span?.bind(request.id);
 		return await request.send();
 	}
 
@@ -1237,7 +1408,7 @@ export class Session {
 	 * way only `stop()` (or breaking out of the loop) ends the cycle.
 	 *
 	 * The cycle is independent of the rest of the session: it does not feed
-	 * {@link setSttResultCallback} or the error handler, and {@link clearBuffer} leaves it running, so a barge-in stops the
+	 * the error handler, and {@link clearBuffer} leaves it running, so a barge-in stops the
 	 * avatar without ending the listening cycle. Failures, including a session
 	 * whose STT type is not streaming, are thrown from the loop.
 	 *
@@ -1308,8 +1479,8 @@ export class Session {
 			}
 			const endOfTurnDetection = info?.stt_type?.end_of_turn_detection === true;
 
-			// Checked after the lookup: stopSession() has dropped the socket, and
-			// opening one now would reconnect a stopped session.
+			// Checked after the lookup: after stopSession() the closed socket would
+			// reject, and the abort reason is the clearer error.
 			if (controller.signal.aborted) throw controller.signal.reason;
 			if (stopWanted) {
 				events.push({ type: 'finished', utteranceCount: 0 });
@@ -1395,7 +1566,7 @@ export class Session {
 
 		try {
 			await recorder.start();
-			// Before getSocket(): after stopSession() it would create, and connect, a new socket.
+			// Before the socket: after stopSession() it rejects, and the abort reason is the clearer error.
 			if (signal?.aborted) throw signal.reason;
 			await until(this.getSocket().ensureOpen());
 
@@ -1467,7 +1638,6 @@ export class Session {
 	 * frame over the session WebSocket on stop.
 	 */
 	private async startRecordedSTT(timeout?: number): Promise<void> {
-		this.pipelineSuppressed = false;
 		this.setChatState(ChatState.RECORDING);
 		try {
 			// WavRecorder handles getUserMedia internally for cross-browser WAV encoding
@@ -1514,6 +1684,18 @@ export class Session {
 	 * @throws Error if not currently recording.
 	 */
 	async stopProcessSTT(language: string | undefined = this.sttLanguage): Promise<string> {
+		const span = this.tracer.begin('stt');
+		try {
+			const text = await this.finishProcessSTT(language, span);
+			span.first();
+			return text;
+		} catch (error) {
+			span.fail('error');
+			throw error;
+		}
+	}
+
+	private async finishProcessSTT(language: string | undefined, span: TraceSpan): Promise<string> {
 		if (this.sttTimeoutHandle) {
 			clearTimeout(this.sttTimeoutHandle);
 			this.sttTimeoutHandle = null;
@@ -1542,7 +1724,7 @@ export class Session {
 		// Store the audio file for playback
 		this.lastRecordedAudioFile = audioFile;
 
-		return await this.transcribeOverSocket(audioFile, language);
+		return await this.transcribeOverSocket(audioFile, language, span);
 	}
 
 	/**
@@ -1567,13 +1749,15 @@ export class Session {
 	}
 
 	/**
-	 * Cancels any ongoing LLM/TTS jobs, clears remote buffers, and resets all
-	 * chat-state timers.
+	 * Cancels the TTS and STF work in flight, clears the remote speech buffer,
+	 * and resets all chat-state timers. Calls already in flight stay cancelled;
+	 * calls made afterwards speak as usual. A `processLLM()` stream keeps going:
+	 * abort the `signal` passed to it.
 	 */
 	async clearBuffer() {
-		// Suppress before cancelling: a queued streaming turn is dequeued the
-		// moment the active one settles, and it must already see the barge-in.
-		this.pipelineSuppressed = true;
+		// clearBuffer stops synthesis and playback, not a caller-driven LLM
+		// iteration or an in-flight STT request, so only those nodes are cancelled.
+		this.tracer.cancelOpen(['tts', 'stf', 'ttstf']);
 		try {
 			this.perso?.clearBuffer();
 		} catch {
@@ -1582,9 +1766,9 @@ export class Session {
 			// local cancellation below is the part that still has to run.
 		}
 		// Barge-in also stops any WebSocket synthesis in flight right away rather
-		// than waiting for the next tts.chunk to notice the suppression: the server
-		// may have nothing more to send, which would leave processTTS pending until
-		// the idle timeout and a streaming consumer blocked on its next chunk.
+		// than waiting for the next tts.chunk to notice the cancellation: the server
+		// may have nothing more to send, which would leave processTTS pending and a
+		// streaming consumer blocked on its next chunk.
 		// cancel() is idempotent and settles the request, which drops it from the set.
 		for (const request of [...this.activeTtsRequests]) {
 			request.cancel();
@@ -1595,18 +1779,15 @@ export class Session {
 		// live turn still waiting for its first chunk has no stream yet, so its
 		// pull loop is released through the cancellation hooks.
 		this.cancelActiveStfStream();
-		for (const cancelLiveTurn of this.liveTurnCancels) {
-			cancelLiveTurn();
+		for (const cancelCall of this.callCancels) {
+			cancelCall();
 		}
-
-		await this.clearLLMJob();
 
 		if (this.lastStfTimeoutHandle !== null) {
 			clearTimeout(this.lastStfTimeoutHandle);
 			this.lastStfTimeoutHandle = null;
 		}
 
-		this.pipelineSuppressed = true;
 		this.resetChatState();
 		// A realtime cycle survives barge-in, so it is still recording.
 		if (this.realtimeSttAbort) this.setChatState(ChatState.RECORDING);
@@ -1629,17 +1810,12 @@ export class Session {
 	}
 
 	/**
-	 * Returns the local microphone stream associated with the session.
-	 * Only available in legacy voice chat mode.
-	 * @returns Local `MediaStream` or `null` if not in legacy mode.
-	 * @deprecated Legacy voice chat mode will be removed in a future version.
-	 */
-	getLocalStream(): MediaStream | null {
-		return this.stream;
-	}
-
-	/**
 	 * Gracefully closes the session and remote connection.
+	 *
+	 * `onClose` subscribers receive `true`, unless the session already closed:
+	 * if the server, the network or a connection timeout closed it first, they
+	 * received `false` then and are not called again. The connection is
+	 * released either way.
 	 */
 	stopSession() {
 		this.close();
@@ -1649,11 +1825,17 @@ export class Session {
 	 * Subscribes to Perso status events and notifies the caller when the session
 	 * closes (distinguishing manual/automatic closure).
 	 *
+	 * Called once per session, with the reason it first closed: `true` for
+	 * `stopSession()`, `false` when the server, the network or a connection
+	 * timeout closed it first. A `stopSession()` after that does not call it
+	 * again, so clean up on every call rather than only on `true`. Subscribe
+	 * before the session closes: the call is not replayed.
+	 *
 	 * In non-WebRTC mode (perso is null), the callback is never invoked and a
 	 * no-op unsubscribe is returned. Use `setErrorHandler` to detect session
 	 * termination caused by heartbeat failure instead.
 	 *
-	 * @param callback Invoked with `true` when closed manually.
+	 * @param callback Invoked once: `true` when closed by `stopSession()`, `false` otherwise.
 	 * @returns Function to unsubscribe the listener.
 	 */
 	onClose(callback: (manualClosed: boolean) => void) {
@@ -1698,29 +1880,6 @@ export class Session {
 	}
 
 	/**
-	 * Streams raw STT text results to the provided callback instead of routing
-	 * them back into the LLM pipeline automatically.
-	 *
-	 * @deprecated Serves only the legacy DataChannel voice-chat path
-	 *   ({@link startVoiceChat}). Take the transcript from {@link stopProcessSTT}'s
-	 *   return value, or iterate {@link startRealtimeSTT} on a streaming session.
-	 *
-	 * @param callback Handler for STT transcripts.
-	 * @returns Function to unsubscribe/reset STT event handling.
-	 */
-	setSttResultCallback(callback: (text: string) => void) {
-		const wrapper = (e: CustomEvent<string>) => {
-			callback(e.detail);
-		};
-		this.sttEventHandler = new EventTarget();
-		this.sttEventHandler.addEventListener('stt', wrapper as EventListener);
-		return () => {
-			this.sttEventHandler?.removeEventListener('stt', wrapper as EventListener);
-			this.sttEventHandler = null;
-		};
-	}
-
-	/**
 	 * Allows UI code to react to LLM/streaming errors.
 	 * @param callback Handler receiving the raised error.
 	 * @returns Function to unsubscribe.
@@ -1742,242 +1901,29 @@ export class Session {
 		return this.sessionId;
 	}
 
-	private async processChatInternal(message: string | Array<object> | null) {
-		this.setChatState(ChatState.LLM);
 
-		const tools = this.clientTools.map((client_tool) => {
-			return {
-				type: 'function',
-				function: {
-					description: client_tool.description,
-					name: client_tool.name,
-					parameters: client_tool.parameters
-				}
+	/**
+	 * Registers a downstream call for barge-in. clearBuffer() and close() fire
+	 * it, and the call's post-await checks read it, so a call interrupted during
+	 * an await stays silent even though calls made later speak.
+	 */
+	private openCallCancel(): CallCancel {
+		let fired = false;
+		let fire!: () => void;
+		const signal = new Promise<void>((resolve) => {
+			fire = () => {
+				fired = true;
+				resolve();
 			};
 		});
-
-		const newMessageHistory = new Array<object>();
-		if (message === null) {
-			// do nothing
-		} else if (message instanceof Array) {
-			newMessageHistory.push(...message);
-		} else if (typeof message === 'string') {
-			newMessageHistory.push({ role: 'user', content: message });
-		}
-
-		const response = await fetch(`${this.apiServer}/api/v1/session/${this.sessionId}/llm/v2/`, {
-			body: JSON.stringify({
-				messages: [...this.messageHistory, ...newMessageHistory],
-				tools: tools
-			}),
-			headers: {
-				'Content-Type': 'application/json'
-			},
-			method: 'POST'
-		});
-
-		if (!response.ok) {
-			const json = await response.json();
-			const error = new LLMError(
-				new ApiError(
-					response.status,
-					json.errors[0].code,
-					json.errors[0].detail,
-					json.errors[0].attr
-				)
-			);
-			this.setError(error);
-			this.setChatState(null, ChatState.LLM);
-
-			return;
-		}
-
-		const reader = response.body?.getReader();
-		const decoder = new TextDecoder('utf-8');
-
-		let contents = '';
-		let pendingToolCallsMessage: any = null;
-		let buffer = '';
-		while (true) {
-			const { done, value } = await reader!.read();
-			if (done) {
-				break;
+		this.callCancels.add(fire);
+		return {
+			stopped: () => fired || this.closed,
+			signal,
+			release: () => {
+				this.callCancels.delete(fire);
 			}
-
-			buffer += decoder.decode(value, { stream: true });
-
-			let boundary;
-			while ((boundary = buffer.indexOf('\n')) !== -1) {
-				if (this.llmCancel) {
-					if (contents.length > 0) {
-						this.addMessageToChatLog(contents, false);
-					}
-					this.setChatState(null, ChatState.LLM);
-
-					return;
-				}
-
-				const line = buffer.slice(0, boundary).trim();
-				buffer = buffer.slice(boundary + 1);
-				if (!line.startsWith('data: {')) {
-					const error = new LLMError(new LLMStreamingResponseError('Failed to parse SSE response'));
-					this.setError(error);
-					this.setChatState(null, ChatState.LLM);
-
-					return;
-				}
-
-				const message = JSON.parse(line.slice(6).trim());
-				if (message.status !== 'success') {
-					const error = new LLMError(new LLMStreamingResponseError(message.reason));
-					this.setError(error);
-					this.setChatState(null, ChatState.LLM);
-
-					return;
-				}
-
-				if (contents.length > 0 && message.type != 'message') {
-					newMessageHistory.push({
-						role: 'assistant',
-						type: 'message',
-						content: contents
-					});
-					this.addMessageToChatLog(contents, false);
-
-					contents = '';
-				}
-
-				if (message.type === 'message') {
-					contents += removeEmoji(message.content);
-					this.processTTSTFInternal(message.content);
-
-					continue;
-				}
-
-				if (message.type === 'tool_call' && message.tool_calls != null) {
-					newMessageHistory.push({
-						role: 'assistant',
-						type: message.type,
-						content: message.content,
-						tool_calls: message.tool_calls
-					});
-
-					pendingToolCallsMessage = message;
-
-					continue;
-				}
-
-				if (message.role === 'tool') {
-					if (message.type === 'tool_call') {
-						newMessageHistory.push({
-							role: message.role,
-							type: message.type,
-							content: message.content,
-							tool_call_id: message.tool_call_id
-						});
-					}
-					continue;
-				}
-			}
-		}
-
-		if (this.llmCancel) {
-			this.setChatState(null, ChatState.LLM);
-
-			return;
-		}
-
-		if (pendingToolCallsMessage != null) {
-			const runTools = [];
-			for (const toolCallMessage of pendingToolCallsMessage.tool_calls) {
-				const chatTool = this.getChatTool(this.clientTools, toolCallMessage.function.name);
-				if (chatTool == null) continue;
-
-				runTools.push(
-					new Promise(async (resolve) => {
-						try {
-							const chatToolResult = await chatTool.call(
-								JSON.parse(toolCallMessage.function.arguments)
-							);
-							resolve({
-								toolCallId: toolCallMessage.id,
-								chatTool: chatTool,
-								chatToolResult: chatToolResult
-							});
-						} catch (e) {
-							resolve({
-								toolCallId: toolCallMessage.id,
-								chatTool: chatTool,
-								chatToolResult: { result: 'error!' }
-							});
-						}
-					})
-				);
-			}
-
-			const toolCallResults = (await Promise.all(runTools)) as Array<{
-				toolCallId: string;
-				chatTool: ChatTool;
-				chatToolResult: object;
-			}>;
-
-			for (const toolCallResult of toolCallResults) {
-				newMessageHistory.push({
-					role: 'tool',
-					content: JSON.stringify(toolCallResult.chatToolResult),
-					tool_call_id: toolCallResult.toolCallId
-				});
-			}
-
-			// Cases requiring a follow-up LLM call:
-			// 1. When requested with a combination of Remote MCP (excluding database_search) and Client Tool
-			// 2. When at least one of the requested Client tools is !executeOnly
-			// In both cases above, a follow-up LLM call must be made.
-			// Since history contains tool results, sending a new message afterwards will only respond to that message
-			const predicate1 =
-				toolCallResults.length > 0 &&
-				pendingToolCallsMessage.tool_calls.length !== toolCallResults.length;
-			const predicate2 = toolCallResults.some((value) => !value.chatTool.executeOnly);
-			if (predicate1 || predicate2) {
-				await this.processChatInternal(newMessageHistory);
-			} else {
-				this.messageHistory.push(...newMessageHistory);
-			}
-		} else {
-			this.messageHistory.push(...newMessageHistory);
-		}
-
-		this.setChatState(null, ChatState.LLM);
-	}
-
-	/**
-	 * Looks up a tool definition by the function name provided in a tool_call.
-	 * @param clientTools Registered tools.
-	 * @param funcName Name requested by the LLM.
-	 * @returns Matching `ChatTool` or null.
-	 */
-	private getChatTool(clientTools: Array<ChatTool>, funcName: string) {
-		for (const tool of clientTools) {
-			if (tool.name === funcName) {
-				return tool;
-			}
-		}
-		return null;
-	}
-
-	/**
-	 * Cancels any in-flight LLM stream by flipping the cancellation flag and
-	 * awaiting the pending promise if necessary.
-	 */
-	private llmCancel = false;
-	private pipelineSuppressed = false;
-
-	private async clearLLMJob() {
-		if (this.llmJob != null) {
-			this.llmCancel = true;
-			await this.llmJob;
-			this.llmCancel = false;
-		}
+		};
 	}
 
 	/**
@@ -1989,26 +1935,30 @@ export class Session {
 	 * exists only for audio the client itself holds (`processSTF`).
 	 * @param message Assistant message to speak aloud.
 	 */
-	private processTTSTFInternal(message: string) {
+	/**
+	 * Sends one `ttstf` frame. Reports what happened so {@link processTTSTF} can
+	 * time the speech.
+	 */
+	private processTTSTFInternal(message: string): 'sent' | 'empty' | 'failed' {
 		const filteredMessage = removeEmoji(message).trim();
 		if (filteredMessage.length === 0) {
-			return;
+			return 'empty';
 		}
 
 		// Recorded before playback starts so an echo of this line arriving on an
 		// always-on microphone can be recognised and discarded.
 		this.rememberSpoken(filteredMessage);
 
-		if (!this.perso) return;
+		if (!this.perso) return 'empty';
 
 		this.setChatState(ChatState.ANALYZING);
 		try {
 			this.perso.ttstf(filteredMessage);
+			return 'sent';
 		} catch (error) {
 			// A frame that never left cannot be answered, so the `stf` response that
-			// would release ANALYZING is not coming. Reported rather than rethrown:
-			// this also runs from the LLM stream's onTTSTF hook, where a throw would
-			// abort a stream that is otherwise healthy.
+			// would release ANALYZING is not coming. Reported rather than rethrown,
+			// so processTTSTF() keeps its fire-and-forget contract.
 			this.setChatState(null, ChatState.ANALYZING);
 			this.setError(
 				error instanceof STFError
@@ -2018,6 +1968,7 @@ export class Session {
 							'channel_closed'
 						)
 			);
+			return 'failed';
 		}
 	}
 
@@ -2099,7 +2050,18 @@ export class Session {
 	/**
 	 * Resets all chat states to an idle baseline and emits the update.
 	 */
+	/**
+	 * Releases a state a call added, unless resetChatState() ran since: the
+	 * reset already dropped that call's hold, and releasing again would take
+	 * away a newer call's hold instead.
+	 * @param epoch {@link chatStateEpoch} read when the state was added.
+	 */
+	private releaseChatState(state: ChatState, epoch: number): void {
+		if (epoch === this.chatStateEpoch) this.setChatState(null, state);
+	}
+
 	private resetChatState() {
+		this.chatStateEpoch++;
 		this.chatStateMap = new Map([
 			[ChatState.RECORDING, 0],
 			[ChatState.LLM, 0],
@@ -2157,6 +2119,7 @@ export class Session {
 	 */
 	async logSessionEvent(detail?: string | Record<string, unknown>): Promise<void> {
 		const detailStr = typeof detail === 'object' ? JSON.stringify(detail) : detail;
+		this.appLogsSent = true;
 		await PersoUtil.sessionEvent(this.apiServer, this.sessionId, SessionEvent.SESSION_LOG, detailStr);
 	}
 
@@ -2177,22 +2140,32 @@ export class Session {
 	 * Gracefully closes the underlying Perso connection on behalf of the session.
 	 */
 	private close() {
+		this.closed = true;
 		this.stopHeartbeat();
-		// SessionSocket.close() does not notify listeners, so the cycle would
-		// otherwise wait forever with the mic open.
+		this.speechOnset.stop();
+		this.tracer.stop();
+		// Ahead of the socket's close notice, so the cycle ends as a stop rather
+		// than as a lost connection.
 		this.realtimeSttAbort?.(
 			sttStreamError({ reason: 'Session stopped', code: SESSION_SOCKET_CODE.DISPOSED })
 		);
-		this.socket?.close();
-		this.socket = null;
+		// Same for TTS: a cancelled synthesis resolves quietly, where the close
+		// notice would report it as a failure.
+		for (const request of [...this.activeTtsRequests]) {
+			request.cancel();
+		}
+		// Kept, not cleared: a cleared reference makes getSocket() open a fresh
+		// socket for this dead session. The closed one rejects every later use.
+		// getSocket(), not `this.socket?.`: a session that never used its socket
+		// needs a closed one too. Building it does not connect.
+		this.getSocket().close();
 		// Cancel before the channel goes away, so the server is not left holding
-		// a streaming turn it thinks is still filling. Suppression stops queued
+		// a streaming turn it thinks is still filling. `closed` stops queued
 		// turns from reopening on the closing channel, and the cancellation
 		// hooks release live turns still waiting for their first chunk.
-		this.pipelineSuppressed = true;
 		this.cancelActiveStfStream();
-		for (const cancelLiveTurn of this.liveTurnCancels) {
-			cancelLiveTurn();
+		for (const cancelCall of this.callCancels) {
+			cancelCall();
 		}
 		this.perso?.closeSelf();
 	}
@@ -2226,94 +2199,65 @@ export class Session {
 }
 
 /**
- * Creates a Session with SDK-driven STT/TTS (current mode): speech is
- * exchanged through the session WebSocket (and the one-shot `/tts/` endpoint
- * for container formats) rather than over a WebRTC audio track.
+ * Forwards `next`/`throw`/`return` to `inner` and marks the span from each
+ * result: the first chunk closes it, an error chunk fails it.
  */
-export function createSession(
-	apiServer: string,
-	sessionId: string,
-	width: number,
-	height: number,
-	clientTools: Array<ChatTool>,
-	videoCodec?: VideoCodec
-): Promise<Session>;
+function observeChunks(
+	inner: AsyncGenerator<LLMStreamChunk>,
+	span: TraceSpan
+): AsyncIterableIterator<LLMStreamChunk> {
+	const mark = async (step: Promise<IteratorResult<LLMStreamChunk>>) => {
+		const result = await step;
+		if (!result.done) {
+			if (result.value.type === 'error') span.fail('error');
+			else span.first();
+		}
+		return result;
+	};
+	return {
+		next: (value?: unknown) => mark(inner.next(value)),
+		throw: (error?: unknown) => mark(inner.throw(error)),
+		return: (value?: unknown) => mark(inner.return(value as void)),
+		[Symbol.asyncIterator]() {
+			return this;
+		}
+	};
+}
+
 /**
- * Creates a Session with bidirectional WebRTC audio (legacy mode).
- * @deprecated Legacy voice chat mode will be removed in a future version.
- *   Use the 5-argument overload with SDK-driven STT/TTS instead.
+ * Creates a Session with SDK-driven STT/TTS: the SDK exchanges speech with the
+ * server over the session WebSocket and only receives audio over WebRTC, unless
+ * an experimental option sends a microphone.
+ *
+ * @param experimental Options of experimental features, read by the feature
+ *   that owns each key; unknown keys are ignored.
  */
-export function createSession(
-	apiServer: string,
-	sessionId: string,
-	width: number,
-	height: number,
-	enableVoiceChat: boolean,
-	clientTools: Array<ChatTool>
-): Promise<Session>;
 export async function createSession(
 	apiServer: string,
 	sessionId: string,
 	width: number,
 	height: number,
-	enableVoiceChatOrClientTools: boolean | Array<ChatTool>,
-	clientToolsOrVideoCodec?: Array<ChatTool> | VideoCodec
+	clientTools: Array<ChatTool> | null | undefined,
+	videoCodec?: VideoCodec,
+	experimental?: Record<string, unknown>
 ): Promise<Session> {
-	if (typeof enableVoiceChatOrClientTools !== 'boolean') {
-		// Modern object/positional form: arg5 is clientTools, arg6 is videoCodec.
-		const videoCodec = clientToolsOrVideoCodec as VideoCodec | undefined;
-		const perso = await Perso.create(apiServer, sessionId, width, height, undefined, videoCodec);
-		reportClientInfo(apiServer, sessionId);
-		return new Session(apiServer, sessionId, perso, enableVoiceChatOrClientTools);
+	// The removed (…, enableVoiceChat, clientTools) form puts a boolean here in
+	// JavaScript; fail with the reason rather than deep inside processLLM. A
+	// missing list means no tools (1.8.x passed it on, and processLLM() then
+	// failed with a TypeError).
+	if (typeof clientTools === 'boolean') {
+		throw new TypeError(
+			'createSession: the enableVoiceChat overload was removed in 2.0.0; pass clientTools as an array. See "Migrating from 1.8.x".'
+		);
 	}
-
-	// Legacy form: arg5 is the enableVoiceChat flag, arg6 is clientTools.
-	const enableVoiceChat = enableVoiceChatOrClientTools;
-	const tools = (clientToolsOrVideoCodec as Array<ChatTool> | undefined) ?? [];
-
-	let stream: MediaStream;
-	let releaseAudioSourceFunc: VoidFunction;
-
-	if (enableVoiceChat) {
-		stream = await navigator.mediaDevices.getUserMedia({
-			audio: true,
-			video: false
-		});
-		releaseAudioSourceFunc = () => {};
-	} else {
-		const audioContext = new AudioContext();
-		const oscillator = audioContext.createOscillator();
-		oscillator.frequency.value = 0;
-		const destination = audioContext.createMediaStreamDestination();
-		oscillator.connect(destination);
-		oscillator.start();
-		stream = destination.stream;
-
-		releaseAudioSourceFunc = () => {
-			oscillator.stop();
-			oscillator.disconnect(destination);
-			audioContext.close();
-		};
+	if (clientTools != null && !Array.isArray(clientTools)) {
+		throw new TypeError('createSession: clientTools must be an array of ChatTool.');
 	}
-
-	const perso = await Perso.create(apiServer, sessionId, width, height, stream);
+	const vad = readVadOptions(experimental);
+	const perso = await Perso.create(apiServer, sessionId, width, height, videoCodec, vad?.microphone);
 	reportClientInfo(apiServer, sessionId);
-
-	if (!perso) {
-		releaseAudioSourceFunc();
-		return new Session(apiServer, sessionId, null, tools);
-	}
-
-	const session = new Session(apiServer, sessionId, perso, tools, {
-		stream,
-		legacyVoiceChatMode: true
-	});
-
-	session.onClose(() => {
-		releaseAudioSourceFunc();
-	});
-
-	return session;
+	if (perso && vad?.onEvent) listenVadEvents(perso, vad.onEvent);
+	return new Session(apiServer, sessionId, perso, clientTools ?? []);
 }
 
 /**

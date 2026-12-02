@@ -36,7 +36,7 @@ key. Create the session id on your server and pass only the id to the client.
 ## Quick start
 
 The two functions you need are `createSessionId` (server) and `createSession`
-(browser). Both take a single options object — no API server URL to wire up.
+(browser). Both take a single options object.
 
 ```ts
 // --- Server (Node.js) ---
@@ -72,8 +72,8 @@ session.setSrc(document.getElementById('video') as HTMLVideoElement);
 
 ## Minimal flow
 
-1. Fetch settings (LLMs, TTSs, STTs, model styles, prompts, …) from the API
-   server using the helpers under `PersoInteractive` — e.g. `getAllSettings({ apiKey })`.
+1. On your server, fetch the available settings (LLMs, TTSs, STTs, model styles, prompts, …)
+   — e.g. `getAllSettings({ apiKey })`.
 2. On your server, call `createSessionId({ apiKey, params })` (or pass
    `sessionTemplateId` instead of `params`) and return the id to the browser.
 3. In the browser, call `createSession({ sessionId, width, height, clientTools })`.
@@ -92,29 +92,41 @@ Full pipeline with individual step control. Use this when you need to handle
 each stage (LLM response, TTS audio, avatar animation) separately.
 
 ```ts
-// 1. Get LLM response
-const llmGenerator = session.processLLM({ message: 'Hello!' });
-let llmResponse = '';
-for await (const chunk of llmGenerator) {
-  if (chunk.type === 'message' && chunk.finish) {
-    llmResponse = chunk.message;
+try {
+  // 1. Get LLM response — failures arrive as `error` chunks, not via setErrorHandler
+  const llmGenerator = session.processLLM({ message: 'Hello!' });
+  let llmResponse = '';
+  for await (const chunk of llmGenerator) {
+    if (chunk.type === 'error') throw chunk.error;
+    if (chunk.type === 'message' && chunk.finish) {
+      llmResponse = chunk.message;
+    }
   }
-}
 
-// 2. Convert text to speech
-const audioBlob = await session.processTTS(llmResponse);
+  // 2. Convert text to speech (a TTS failure resolves `undefined` and goes to setErrorHandler)
+  const audioBlob = await session.processTTS(llmResponse);
 
-// 3. Animate avatar with audio — decoded locally and streamed to the server,
-//    so the avatar starts speaking before the whole clip has been transmitted
-if (audioBlob) {
-  await session.processSTF(audioBlob, undefined, llmResponse);
+  // 3. Animate avatar with audio — decoded locally and streamed to the server,
+  //    so the avatar starts speaking before the whole clip has been transmitted.
+  //    Rejects with an STFError on failure.
+  if (audioBlob) {
+    await session.processSTF(audioBlob, llmResponse);
+  }
+} catch (error) {
+  console.error('Chat turn failed:', error);
 }
 ```
 
+`processLLM()` throws on an empty `message`, so trim and check user input first. To
+stop a reply, pass a `signal` to `processLLM()` and abort it together with
+`clearBuffer()`: `clearBuffer()` alone stops the speech but not the LLM. An aborted
+stream still ends with a `finish` chunk holding the partial reply, so check
+`signal.aborted` before speaking it.
+
 `processSTF()` always streams: the clip is decoded in the browser and sent as PCM
-rather than uploaded as a file. The second argument is a legacy format hint and is
-**ignored** — the container is detected from the audio bytes — and the call
-resolves with `void`, not a file reference. See
+rather than uploaded as a file. The container is detected from the audio bytes, so
+no format is passed; the optional second argument is a caption. The call resolves
+with `void`, not a file reference. See
 [How audio reaches the avatar (STF)](/api/#how-audio-reaches-the-avatar-stf).
 
 With voice input (STT → LLM → TTS → STF):
@@ -122,7 +134,9 @@ With voice input (STT → LLM → TTS → STF):
 ```ts
 await session.startProcessSTT();
 const text = await session.stopProcessSTT();
-// Pass `text` to the processLLM pipeline above
+if (text.trim()) {
+  // Pass `text` to the processLLM pipeline above
+}
 ```
 
 ### Streaming TTS
@@ -151,41 +165,52 @@ split samples, so decoding a chunk on its own turns speech into noise. Abandon a
 turn with `await stream.cancel()`.
 
 **Unlike STT, this transport is not chosen for you.** `processStreamingTTS()`
-requires a session whose TTS type reports `streamable: true`. Every other state
-rejects with `TTSNotStreamableError` before any request goes out — `false`, a
-null or absent field, a session created without TTS, or a session row the SDK
-could not read — because the TTS type is fixed when the session is created, so no
-retry can make that session stream.
+requires a session created with a streamable voice: pick `tts_type` from the
+`getTTSs()` entries whose `streamable` is `true` and pass the entry's `name`, or
+create the session from a session template whose `tts_type.streamable` is
+`true`. Every other case rejects with `TTSNotStreamableError` before any
+request goes out — `false`, a null or absent field, a session created without
+TTS, or a session that could not be read. A session without a streamable voice
+keeps that setup for its lifetime, so no retry can make it stream.
+
+A `TTSNotStreamableError` is usually a setup error: create the session with a
+streamable voice as above. If the session could not be read, a later call may
+succeed.
 
 ```ts
 import { TTSNotStreamableError } from 'perso-interactive-sdk-web/client';
 
+let stream;
 try {
-  const stream = await session.processStreamingTTS(text);
-  // consume `stream` as above
+  stream = await session.processStreamingTTS(text);
 } catch (error) {
   if (error instanceof TTSNotStreamableError) {
-    const audioBlob = await session.processTTS(text); // works on every voice
+    // Usually a setup error: create the session with a tts_type whose `streamable` is true.
+    console.error(`TTS type ${error.ttsType ?? 'unknown'} cannot stream`);
   }
+  throw error;
+}
+if (stream) {
+  // consume `stream` as above
 }
 ```
 
-`processTTS()` is never gated this way, and on a streamable voice it synthesizes
-progressively and reassembles the audio internally — so the clip is ready sooner
-while the return value stays a single `Blob`. An `output_format`
-other than `pcm`/`pcm_24000` — and any non-streamable voice — keeps it on the
-one-shot `POST /tts/` endpoint, the only one that produces containers.
+`processTTS()` is never gated this way, but it returns the whole clip at once,
+so it does not replace a stream. On a streamable voice it returns a WAV clip; on
+any other voice it returns the requested `output_format` (MP3 by default). A
+streamable voice accepts only `pcm`/`pcm_24000`, so any other `output_format` on
+one fails with a `TTSError`; omit `output_format` there to get WAV.
 
 ::: warning
 Whether audio arrives progressively is decided by the voice's TTS provider, not
 by this method — a `streamable: true` voice may still deliver everything at the
 end. The flag governs availability, not latency. Its value is server-side data
-that can differ per environment for the same voice, so check the environment you
-target with `getSessionInfo()`.
+that can change without an SDK release, so read it for the session with
+`getSessionInfo()`.
 :::
 
 See [Only a streamable voice may stream](/api/#only-a-streamable-voice-may-stream)
-for the full table and [Streaming TTS (PCM)](/api/#streaming-tts-pcm) for the
+for the gating rules and [Streaming TTS (PCM)](/api/#streaming-tts-pcm) for the
 wire format.
 
 ### Speech recognition modes
@@ -220,7 +245,10 @@ const stt = session.startRealtimeSTT({ language: 'ko' });
 endButton.onclick = () => stt.stop();
 for await (const event of stt) {
   if (event.type === 'utterance') {
-    for await (const chunk of session.processLLM({ message: event.text })) {
+    const message = event.text.trim();
+    if (message.length === 0) continue; // processLLM() throws on ''
+    for await (const chunk of session.processLLM({ message })) {
+      if (chunk.type === 'error') { console.error('LLM error:', chunk.error); break; }
       if (chunk.type === 'message' && chunk.finish) session.processTTSTF(chunk.message);
     }
   }
@@ -230,18 +258,13 @@ for await (const event of stt) {
 `mode` picks the call; `end_of_turn_detection` then shapes the UI: a microphone
 that stays open needs a live indicator rather than a press-and-hold button.
 
-::: warning
-Streaming STT requires a backend serving `/api/v1/settings/stt_type/v2/`.
-Against an older server every STT type is treated as `NON_STREAMING`.
-Since SDK 1.8.0 it also needs server 2026.09.06 or later (`realtime_stt.*` frames).
-:::
-
 See [STT interaction modes](/api/#stt-interaction-modes) for the full reference.
 
 ### Direct Speech — processTTSTF
 
 Avatar speaks text directly without LLM. Useful for scripted greetings,
-announcements, or guided messages.
+announcements, or guided messages. The line is added to the chat log but is not
+part of what `processLLM()` sees; put anything the LLM must know in the prompt.
 
 ```ts
 session.processTTSTF('Welcome! How can I help you today?');
@@ -283,27 +306,6 @@ const session = await createSession({
 See [ChatTool](/api/#chattool) for the argument shapes and a full interaction
 trace.
 
-### Legacy — processChat
-
-::: warning Deprecated
-`processChat()` predates the step-controlled pipeline and is marked
-`@deprecated`. It still works, but new integrations should use the
-[processLLM → processTTS → processSTF](#chat-recommended-—-processllm-→-processtts-→-processstf)
-flow above.
-:::
-
-One call that runs LLM → TTS → lip-sync internally, with synthesis and lip-sync
-handled server-side. Nothing is exposed between the steps, so you cannot read the
-LLM response before it is spoken, substitute your own audio, or start playback on
-the first TTS chunk — which is why the pipeline above is the recommended shape.
-
-```ts
-session.processChat('Hello!');
-```
-
-`processCustomChat()` belongs to the same family and is **deprecated**: use
-`processTTSTF()` and manage history yourself with `getMessageHistory()`.
-
 ## Lifecycle & observability
 
 ```ts
@@ -318,7 +320,10 @@ session.stopSession();               // tear down WebRTC + media
 
 `clearBuffer()` is what a "stop speaking" button calls. It drops the audio the
 avatar has not spoken yet and also stops a live source `processSTF()` is still
-consuming, so a barged-in turn ends instead of queueing behind the old one. An open
+consuming, so a barged-in turn ends instead of queueing behind the old one.
+`clearBuffer()` does not stop a `processLLM()` stream, which keeps generating and
+adds the unheard reply to the LLM history, so the stop button should also abort the
+`signal` passed to `processLLM()`. An open
 `startRealtimeSTT()` cycle keeps recording after `clearBuffer()` — call `stt.stop()`
 to end the cycle as well.
 

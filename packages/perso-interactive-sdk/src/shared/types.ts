@@ -52,14 +52,13 @@ export interface TTSType {
  * sent outbound, so a typo that would otherwise come back as an opaque 400 is
  * worth catching at compile time.
  *
- * This is the endpoint's format list, not a list every SDK path can decode.
+ * This lists every format the server can produce, not every one the SDK can decode.
  * `Session.processTTS` decodes what it receives, and the `pcm*` members arrive
- * headerless: on the one-shot `/tts/` path — a voice that is not streamable, or
- * `'pcm_44100'` on any voice — there is no rate on the wire to build a container
- * from, so the returned Blob is not playable. Ask for a `wav*` or `mp3*` member
- * there, and reach raw PCM through `processStreamingTTS`, whose decoder knows
- * the rate by contract. `makeTTS` is unaffected: it hands back the Base64
- * payload for the caller to decode.
+ * headerless. On a voice that is not streamable the bytes come back without a
+ * container, so the returned Blob is not playable; ask for a `wav*` or `mp3*`
+ * member there. A streamable voice accepts only `pcm`/`pcm_24000`, and rejects
+ * `pcm_44100` with a TTSError. Reach raw PCM through `processStreamingTTS`, whose decoder knows
+ * the rate by contract.
  */
 export type TTSOutputFormat =
 	| 'pcm'
@@ -73,31 +72,11 @@ export type TTSOutputFormat =
 
 /**
  * Audio formats accepted by the streaming TTS calls — the subset of
- * {@link TTSOutputFormat} the session WebSocket (`tts.request`) can carry. It
- * is PCM-only: the socket produces `pcm_24000`, and `pcm` is kept as an alias
+ * {@link TTSOutputFormat} a streamable voice's `tts.request` can carry. It is
+ * PCM-only: the socket produces `pcm_24000`, and `pcm` is kept as an alias
  * for source compatibility; both resolve to the same 24 kHz mono output.
  */
 export type StreamingTTSOutputFormat = Extract<TTSOutputFormat, 'pcm' | 'pcm_24000'>;
-
-/**
- * Response from POST /api/v1/session/{session_id}/tts/.
- *
- * `normalized_text` is what the voice actually spoke after the session's
- * normalization config ran, and `locale` is the voice it resolved to — both
- * useful for captions, so unlike {@link STTResponse} the SDK exposes the whole
- * payload.
- *
- * The schema marks all three required, but the two extra fields are optional
- * here: `makeTTS` hands the parsed body straight back without checking it, so a
- * required annotation would be promising something no code enforces. A field
- * that always arrives only costs one `??` at the call site.
- */
-export interface TTSResponse {
-	/** Base64-encoded audio in the requested {@link TTSOutputFormat}. */
-	audio: string;
-	locale?: string;
-	normalized_text?: string;
-}
 
 /** Interaction mode an STT type supports. The two are mutually exclusive. */
 export type STTMode = 'NON_STREAMING' | 'STREAMING';
@@ -156,12 +135,6 @@ export interface ModelFile {
 	file?: string | null;
 }
 
-/**
- * @deprecated Renamed to {@link ModelFile}. Kept as an alias because the old
- * name has shipped from the client entry since 1.3.0.
- */
-export type AIHumanModelFile = ModelFile;
-
 export interface ModelStyle {
 	name: string;
 	model: string;
@@ -196,6 +169,22 @@ export interface MCPServer {
 	extra_data?: unknown | null;
 }
 
+/**
+ * A pre-built agent from the Perso AI backoffice, as returned by
+ * `getInteractiveAgentConfigs()`. Its prompts, tools and models are managed on
+ * the server and not exposed here.
+ */
+export interface InteractiveAgentConfig {
+	/** `pliac-*` identifier passed as `interactive_agent_config`. */
+	interactiveagentconfig_id: string;
+	name: string;
+	description: string;
+	/** First message the avatar speaks. Empty string when unset. */
+	intro_message: string;
+	/** Null for a global config shared across organizations. */
+	organization: string | null;
+}
+
 /** Lifecycle position of a session. */
 export type SessionStatus = 'CREATED' | 'EXCHANGED' | 'IN_PROGRESS' | 'TERMINATED';
 
@@ -213,11 +202,20 @@ export interface SessionInfo {
 	session_id: string;
 	client_sdp: string | null;
 	server_sdp: string | null;
-	prompt: Prompt;
+	/** Null on a session driven by `interactive_agent_config`. */
+	prompt: Prompt | null;
 	document?: string | null;
-	llm_type: LLMType;
+	/** Null on a session driven by `interactive_agent_config`. */
+	llm_type: LLMType | null;
+	/**
+	 * The agent running this session's LLM turns, or null/absent for a prompt +
+	 * llm_type session. Optional so literals built by callers who never use
+	 * agents need not list it; servers that predate agents omit it too.
+	 */
+	interactive_agent_config?: InteractiveAgentConfig | null;
 	model_style: ModelStyle;
-	tts_type: TTSType;
+	/** Null on a session created without TTS. */
+	tts_type: TTSType | null;
 	/**
 	 * Null on a session created without speech recognition. `mode` and
 	 * `end_of_turn_detection` on this field are what decide whether
@@ -277,6 +275,11 @@ export interface SessionTemplate {
 	model_style: ModelStyle | null;
 	background_image: BackgroundImage | null;
 	agent: string | null;
+	/**
+	 * Set on an agent template; such a template carries no prompt or llm_type.
+	 * Optional for the same reason as `SessionInfo.interactive_agent_config`.
+	 */
+	interactive_agent_config?: InteractiveAgentConfig | null;
 	padding_left: number | null;
 	padding_top: number | null;
 	padding_height: number | null;

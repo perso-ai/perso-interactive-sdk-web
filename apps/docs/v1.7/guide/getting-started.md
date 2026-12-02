@@ -44,7 +44,7 @@ key. Create the session id on your server and pass only the id to the client.
 ## Quick start
 
 The two functions you need are `createSessionId` (server) and `createSession`
-(browser). Both take a single options object — no API server URL to wire up.
+(browser). Both take a single options object.
 
 ```ts
 // --- Server (Node.js) ---
@@ -188,8 +188,8 @@ one-shot `POST /tts/` endpoint, the only one that produces containers.
 Whether audio arrives progressively is decided by the voice's TTS provider, not
 by this method — a `streamable: true` voice may still deliver everything at the
 end. The flag governs availability, not latency. Its value is server-side data
-that can differ per environment for the same voice, so check the environment you
-target with `getSessionInfo()`.
+that can change without an SDK release, so read it for the session with
+`getSessionInfo()`.
 :::
 
 See [Only a streamable voice may stream](/v1.7/api/#only-a-streamable-voice-may-stream)

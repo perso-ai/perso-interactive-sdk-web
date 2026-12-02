@@ -1,22 +1,7 @@
-# Perso Interactive SDK details (js)
+# Perso Interactive SDK details
 
-The Perso Interactive SDK talks to the Perso production API server
-(`https://platform.perso.ai`) by default. All SDK calls take an options object —
+The Perso Interactive SDK connects to the Perso service for you. All SDK calls take an options object —
 you only need to provide your API key and the call-specific arguments.
-
-To target another environment, every options object — `createSessionId`, `createSession`
-(object form), the catalog getters that take `{ apiKey }` (`getLLMs`, `getTTSs`, ...,
-`getAllSettings`), `makeTTS`, `getSessionInfo`, `getIntroMessage`, `getSessionTemplate`,
-`getTextNormalization` — accepts an optional `apiServer: string`. Omit it for production;
-the default is exported as `DEFAULT_API_SERVER` from both `perso-interactive-sdk-web/client`
-and `perso-interactive-sdk-web/server`. Trailing slashes are trimmed.
-
-```typescript
-import { DEFAULT_API_SERVER, getAllSettings } from "perso-interactive-sdk-web/server";
-
-DEFAULT_API_SERVER; // "https://platform.perso.ai"
-const stageSettings = await getAllSettings({ apiKey, apiServer: "https://stage-platform.perso.ai" });
-```
 
 ## Migrating from 1.6.x
 
@@ -72,7 +57,6 @@ function createSessionId(options: {
     text_normalization_locale?: string | null;
     stt_text_normalization_config?: string;
     stt_text_normalization_locale?: string | null;
-    extra_data?: unknown;
   };
 }): Promise<string>;
 
@@ -104,7 +88,6 @@ function createSessionId(options: {
 | `params.padding_left` | No | AI avatar horizontal position (A number between -1.0 and 1.0, default 0.0) |
 | `params.padding_top` | No | AI avatar vertical position (A number between 0.0 and 1.0, default 0.0) |
 | `params.padding_height` | No | The scale of AI avatar height; the width of the AI avatar cannot exceed the width of the background (A number between 0.0 and 5.0, default 1.0) |
-| `params.extra_data` | No | Free-form JSON stored with the session for caller-defined metadata. Read it back from `SessionInfo.extra_data`. Must be JSON-serializable; pass `null` to store an explicit null. |
 
 ```typescript
 // Form A — from explicit params
@@ -190,8 +173,6 @@ app.post("/api/session", async (req, res) => {
         // stt_text_normalization_config: "<textnormalizationconfig_id>", // optional
         // stt_text_normalization_locale: "ko", // optional
       },
-      // apiServer defaults to "https://platform.perso.ai".
-      // Pass it explicitly to point at another environment (e.g., stage).
     });
     res.json({ sessionId });
   } catch (error) {
@@ -359,8 +340,7 @@ const ttsTypes = await getTTSs({ apiKey });
     "model"?: string | null,
     "voice"?: string | null,
     "voice_settings"?: unknown | null,
-    "style"?: string | null,
-    "voice_extra_data"?: unknown | null
+    "style"?: string | null
   }
 ]
 ```
@@ -724,8 +704,7 @@ const templates = await getSessionTemplates({ apiKey });
       "model"?: string | null,
       "voice"?: string | null,
       "voice_settings"?: unknown | null,
-      "style"?: string | null,
-      "voice_extra_data"?: unknown | null
+      "style"?: string | null
     } | null,
     "stt_type": {
       "name": string,
@@ -765,7 +744,6 @@ const templates = await getSessionTemplates({ apiKey });
     "padding_left": number | null,
     "padding_top": number | null,
     "padding_height": number | null,
-    "extra_data": object | null,
     "mcp_servers"?: [
       {
         "mcpserver_id": string,
@@ -773,8 +751,7 @@ const templates = await getSessionTemplates({ apiKey });
         "description"?: string,
         "url": string,
         "transport_protocol"?: string,
-        "server_timeout_sec"?: number,
-        "extra_data"?: object | null
+        "server_timeout_sec"?: number
       }
     ],
     "created_at": string,
@@ -922,15 +899,14 @@ Whether audio actually arrives while it is being synthesized is decided by the T
 
 > **`streamable` governs availability, not latency.** A `streamable: true` voice may still deliver everything at the end. Read the flag as the server's statement about whether streaming may be used for the session — which is what the SDK enforces — and treat progressive delivery as a property of the provider that no flag announces.
 >
-> **The value is per-environment server data and is corrected independently of the SDK.** The same voice can be streamable on one environment and gated on another. Check the environment you target with `getSessionInfo()` rather than assuming a voice's value carries across.
+> **The value is server data and can change without an SDK release.** Read it for the session with `getSessionInfo()` rather than assuming it.
 
 ### PersoUtilServer
 
 > **Server-side only**: Available from `perso-interactive-sdk-web/server`.
 
-Server-side alias for the internal `PersoUtil` class. Exposes low-level static methods
-for direct API calls (e.g., `getLLMs`, `getPrompts`, `getModelStyles`).
-Most users should prefer the top-level convenience functions instead.
+Server-side alias for the internal `PersoUtil` class, kept for internal use. Use the
+top-level functions above (for example `getLLMs({ apiKey })`) instead.
 
 ### Get session info
 
@@ -981,7 +957,6 @@ interface SessionInfo {
   padding_top: number | null;
   padding_height: number | null;
   background_image: BackgroundImage | null;
-  extra_data?: unknown | null;
   capability: SessionCapability[];
   mcp_servers: MCPServer[];
 }
@@ -2643,7 +2618,7 @@ first turn. Call `dispose()` when you are done so that connection is released.
 
 ```typescript
 interface LlmProcessorConfig {
-  apiServer: string;
+  apiServer: string; // pass DEFAULT_API_SERVER
   sessionId: string;
   clientTools: Array<ChatTool>;
   callbacks: LlmProcessorCallbacks;
@@ -2654,7 +2629,7 @@ interface LlmProcessorConfig {
 
 | Property | Description |
 |----------|-------------|
-| `apiServer` | Perso API server URL |
+| `apiServer` | Pass `DEFAULT_API_SERVER` (exported from `perso-interactive-sdk-web/client`) |
 | `sessionId` | Session ID for the LLM conversation |
 | `clientTools` | Default client tools available for LLM tool calling |
 | `callbacks` | Callback functions for side effects |
@@ -2695,10 +2670,10 @@ Streams LLM responses with full tool execution support. Tool calls are executed 
 **Example usage:**
 
 ```typescript
-import { LlmProcessor, ChatTool, ChatState } from 'perso-interactive-sdk-web/client';
+import { LlmProcessor, ChatTool, ChatState, DEFAULT_API_SERVER } from 'perso-interactive-sdk-web/client';
 
 const processor = new LlmProcessor({
-  apiServer: "https://platform.perso.ai",
+  apiServer: DEFAULT_API_SERVER,
   sessionId: "your-session-id",
   clientTools: [weatherTool],
   callbacks: {

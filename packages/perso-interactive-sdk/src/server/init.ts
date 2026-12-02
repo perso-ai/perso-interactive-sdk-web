@@ -1,7 +1,7 @@
 import { resolveApiServer } from '../shared/api-server';
 import { ApiError, wrapSessionCreationApiError } from '../shared/error';
 import { PersoUtil } from '../shared/perso_util';
-import { buildSessionCreateBody, sessionTemplateToParams } from '../shared/session-create';
+import { buildSessionCreateBody } from '../shared/session-create';
 import type { CreateSessionIdBody } from '../shared/session-create';
 
 type CreateSessionIdObjectOptions =
@@ -71,17 +71,12 @@ async function createSessionIdInternal(
 	paramsOrTemplateId: CreateSessionIdBody | string
 ): Promise<string> {
 	try {
-		let params: CreateSessionIdBody;
-
-		if (typeof paramsOrTemplateId === 'string') {
-			const template = await PersoUtil.getSessionTemplate(apiServer, apiKey, paramsOrTemplateId);
-
-			params = sessionTemplateToParams(template);
-		} else {
-			params = paramsOrTemplateId;
-		}
-
-		const body = buildSessionCreateBody(params);
+		// A template id goes to the server as is: it copies the whole template,
+		// capability and agent included, so no field can be lost in a client mapping.
+		const body =
+			typeof paramsOrTemplateId === 'string'
+				? { session_template: paramsOrTemplateId }
+				: buildSessionCreateBody(paramsOrTemplateId);
 
 		const response = await fetch(`${apiServer}/api/v1/session/`, {
 			body: JSON.stringify(body),

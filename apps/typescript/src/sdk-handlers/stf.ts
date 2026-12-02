@@ -13,8 +13,8 @@ export function formatSize(bytes: number): string {
 	return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
 }
 
-export async function processSTF(session: Session, file: File, format: 'mp3' | 'wav'): Promise<void> {
-	await session.processSTF(file, format, '');
+export async function processSTF(session: Session, file: File): Promise<void> {
+	await session.processSTF(file, '');
 }
 
 export function setupDropZone(

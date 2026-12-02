@@ -149,7 +149,8 @@ export class TTSError extends Error {
 	 * {@link TTS_ERROR_CODE}) — an open string, since the server relays the
 	 * provider's own codes verbatim. A client-requested cancel surfaces as
 	 * `code === 'cancelled'`, which callers should treat distinctly from a
-	 * failure. A decode failure has no code, so this is `undefined`.
+	 * failure. `undefined` only for a wrapped {@link TTSDecodeError}, which TTS
+	 * calls no longer produce.
 	 */
 	get code(): string | undefined {
 		return this.underlyingError instanceof ApiError ? this.underlyingError.code : undefined;
@@ -164,7 +165,7 @@ export class TTSDecodeError extends Error {
 
 /**
  * Wraps a streaming `tts.error` payload as an {@link ApiError} so it can be
- * carried by {@link TTSError} alongside REST failures.
+ * carried by {@link TTSError}.
  *
  * Mirrors {@link sttStreamError}: `errorCode` is 0 because a WebSocket frame has
  * no HTTP status; the protocol code lives in `code`.
@@ -189,14 +190,18 @@ export function ttsStreamError(failure: {
  * field, a session with no TTS type, and a row that could not be read — because
  * streaming synthesis is unusable on a voice that does not support it, and a
  * request built on an unconfirmed flag can only fail later and less clearly.
- * `processTTS()` needs no streaming support and is the documented fallback.
+ * Except when the row could not be read (transient; the next call reads it
+ * again), treat it as a session setup error: create the session with a
+ * `tts_type` whose `streamable` is `true`. `processTTS()` works on every voice
+ * but returns the whole clip at once, so it is no drop-in replacement for a
+ * stream.
  */
 export class TTSNotStreamableError extends Error {
 	constructor(public ttsType?: string) {
 		super(
 			ttsType
-				? `TTS type "${ttsType}" does not report streamable: true; use processTTS() instead`
-				: "This session's TTS type does not report streamable: true; use processTTS() instead"
+				? `TTS type "${ttsType}" does not report streamable: true; create the session with a streamable tts_type`
+				: "This session's TTS type does not report streamable: true; create the session with a streamable tts_type"
 		);
 		this.name = 'TTSNotStreamableError';
 	}

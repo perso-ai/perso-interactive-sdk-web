@@ -43,9 +43,7 @@ export default function TTSTFInput({ session, enableButton }: TTSTFInputProps) {
 					Send
 				</button>
 			</div>
-			<p className="section-hint">
-				Sends text directly to TTS &rarr; STF (bypasses LLM)
-			</p>
+			<p className="section-hint">Sends text directly to TTS &rarr; STF (bypasses LLM)</p>
 		</>
 	);
 }

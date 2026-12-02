@@ -23,10 +23,15 @@ const repoRoot = resolve(docsRoot, '..', '..');
 
 export const versions: DocsVersion[] = [
 	{
-		label: 'v1.8.1 (latest)',
+		label: 'v2.0.0 (latest)',
 		base: '',
 		apiDocsPath: resolve(repoRoot, 'core/api-docs.md'),
 		isLatest: true,
+	},
+	{
+		label: 'v1.8',
+		base: '/v1.8',
+		apiDocsPath: resolve(docsRoot, 'v1.8/api-docs.md'),
 	},
 	{
 		label: 'v1.7',
@@ -86,7 +91,8 @@ function readHeadings(filePath: string): string[] {
 			continue;
 		}
 		if (inFence) continue;
-		const match = /^##\s+(.+?)\s*$/.exec(line);
+		// Version sections sit as H3s under "## Migration guides"; list them too.
+		const match = /^(?:##|###(?=\s+Migrating from\b))\s+(.+?)\s*$/.exec(line);
 		if (match) headings.push(match[1]);
 	}
 	return headings;
@@ -94,7 +100,10 @@ function readHeadings(filePath: string): string[] {
 
 const MAIN_API = new Set(['PersoInteractive', 'Session', 'ChatState', 'ChatTool']);
 
-function categorize(heading: string): 'main' | 'errors' | 'helpers' {
+// "Migration guides" (latest) and the older top-level "Migrating from X" sections
+// in archived snapshots both belong in their own group, not under helpers.
+function categorize(heading: string): 'main' | 'errors' | 'helpers' | 'migration' {
+	if (/^migrat/i.test(heading)) return 'migration';
 	if (MAIN_API.has(heading)) return 'main';
 	if (/error$/i.test(heading)) return 'errors';
 	return 'helpers';
@@ -107,6 +116,7 @@ export function buildApiSidebar(version: DocsVersion): DefaultTheme.SidebarItem[
 	const main: DefaultTheme.SidebarItem[] = [];
 	const errors: DefaultTheme.SidebarItem[] = [];
 	const helpers: DefaultTheme.SidebarItem[] = [];
+	const migration: DefaultTheme.SidebarItem[] = [];
 
 	for (const heading of headings) {
 		const item = { text: heading, link: `${apiBase}#${slugify(heading)}` };
@@ -120,6 +130,9 @@ export function buildApiSidebar(version: DocsVersion): DefaultTheme.SidebarItem[
 			case 'helpers':
 				helpers.push(item);
 				break;
+			case 'migration':
+				migration.push(item);
+				break;
 		}
 	}
 
@@ -127,6 +140,7 @@ export function buildApiSidebar(version: DocsVersion): DefaultTheme.SidebarItem[
 	if (main.length) groups.push({ text: 'API Reference', items: main });
 	if (errors.length) groups.push({ text: 'Errors', items: errors });
 	if (helpers.length) groups.push({ text: 'Types & Helpers', items: helpers });
+	if (migration.length) groups.push({ text: 'Migration', items: migration });
 	return groups;
 }
 

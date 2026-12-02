@@ -6,7 +6,7 @@ import './global.css';
 
 export const metadata: Metadata = {
 	title: 'SDK Playground — Next.js',
-	icons: { icon: '/favicon.png' },
+	icons: { icon: '/favicon.png' }
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

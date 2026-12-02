@@ -9,7 +9,10 @@
  * 1. Manual Configuration — Specify each parameter (LLM, TTS, STT, model style, etc.)
  * 2. Session Template    — Use a pre-configured template ID (all settings bundled)
  *
- * Both methods return a session ID that is passed to the client's createSession().
+ * To let an interactive agent run the conversation instead of an LLM type +
+ * prompt, see 06-interactive-agent.ts.
+ *
+ * Every method returns a session ID that is passed to the client's createSession().
  */
 
 import {
@@ -20,7 +23,8 @@ import {
 	NotInOrganizationError
 } from 'perso-interactive-sdk-web/server';
 
-import { createSession, type Session } from 'perso-interactive-sdk-web/client';
+import { createSession } from 'perso-interactive-sdk-web/client';
+import type { Session } from 'perso-interactive-sdk-web/client';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Method 1: Manual Configuration
@@ -37,24 +41,25 @@ import { createSession, type Session } from 'perso-interactive-sdk-web/client';
  * capability out of the session — a session that only lip-syncs audio you send
  * with `processSTF` needs no LLM, TTS or STT at all.
  *
- * @param apiServer - Perso API server URL (e.g., 'https://platform.perso.ai')
- * @param apiKey    - API key (must be kept server-side only!)
+ * @param apiKey - API key (must be kept server-side only!)
  */
 async function example_manualConfiguration(
-	apiServer: string,
 	apiKey: string
 ): Promise<string> {
-	const sessionId = await createSessionId(apiServer, apiKey, {
-		using_stf_webrtc: true,
-		model_style: 'your-model-style-name',
-		prompt: 'your-prompt-id',
-		llm_type: 'your-llm-type',
-		tts_type: 'your-tts-type',
-		stt_type: 'your-stt-type'
-		// Optional parameters:
-		// document: 'your-document-id',
-		// background_image: 'your-background-image-id',
-		// mcp_servers: ['mcp-server-id-1', 'mcp-server-id-2'],
+	const sessionId = await createSessionId({
+		apiKey,
+		params: {
+			using_stf_webrtc: true,
+			model_style: 'your-model-style-name',
+			prompt: 'your-prompt-id',
+			llm_type: 'your-llm-type',
+			tts_type: 'your-tts-type',
+			stt_type: 'your-stt-type'
+			// Optional parameters:
+			// document: 'your-document-id',
+			// background_image: 'your-background-image-id',
+			// mcp_servers: ['mcp-server-id-1', 'mcp-server-id-2'],
+		}
 	});
 
 	console.log('Session created (manual):', sessionId);
@@ -72,17 +77,15 @@ async function example_manualConfiguration(
  * etc.) into a single reusable preset managed in the dashboard.
  * Just pass the template ID — no manual configuration needed.
  *
- * @param apiServer - Perso API server URL
  * @param apiKey    - API key (must be kept server-side only!)
  * @param templateId - Session template ID from getSessionTemplates()
  */
 async function example_sessionTemplate(
-	apiServer: string,
 	apiKey: string,
 	templateId: string
 ): Promise<string> {
-	// Pass the template ID directly as a string — that's it!
-	const sessionId = await createSessionId(apiServer, apiKey, templateId);
+	// Pass the template ID — that's it!
+	const sessionId = await createSessionId({ apiKey, sessionTemplateId: templateId });
 
 	console.log('Session created (template):', sessionId);
 	return sessionId;
@@ -101,8 +104,8 @@ async function example_sessionTemplate(
  *   - LLM, TTS, STT types
  *   - Optional: document, background image, MCP servers
  */
-async function example_listTemplates(apiServer: string, apiKey: string) {
-	const templates = await getSessionTemplates(apiServer, apiKey);
+async function example_listTemplates(apiKey: string) {
+	const templates = await getSessionTemplates({ apiKey });
 
 	console.log(`Found ${templates.length} template(s):`);
 
@@ -113,6 +116,7 @@ async function example_listTemplates(apiServer: string, apiKey: string) {
 		// of these can be absent.
 		console.log(`    Model Style : ${t.model_style?.name ?? '(none)'}`);
 		console.log(`    LLM         : ${t.llm_type?.name ?? '(none)'}`);
+		console.log(`    Agent       : ${t.interactive_agent_config?.name ?? '(none)'}`);
 		console.log(`    TTS         : ${t.tts_type?.name ?? '(none)'}`);
 		console.log(`    STT         : ${t.stt_type?.name ?? '(none)'}`);
 	}
@@ -131,7 +135,6 @@ async function example_listTemplates(apiServer: string, apiKey: string) {
  * Useful during migration or when template support is optional.
  */
 async function example_templateWithFallback(
-	apiServer: string,
 	apiKey: string,
 	fallbackParams: {
 		modelStyle: string;
@@ -142,7 +145,7 @@ async function example_templateWithFallback(
 	}
 ): Promise<string> {
 	// Try to fetch templates; default to empty array on failure
-	const templates = await getSessionTemplates(apiServer, apiKey).catch(() => []);
+	const templates = await getSessionTemplates({ apiKey }).catch(() => []);
 
 	let sessionId: string;
 
@@ -151,18 +154,21 @@ async function example_templateWithFallback(
 		const template = templates[0];
 		console.log(`Using template: "${template.name}"`);
 
-		sessionId = await createSessionId(apiServer, apiKey, template.sessiontemplate_id);
+		sessionId = await createSessionId({ apiKey, sessionTemplateId: template.sessiontemplate_id });
 	} else {
 		// No templates — fall back to manual configuration
 		console.log('No templates found, using manual configuration.');
 
-		sessionId = await createSessionId(apiServer, apiKey, {
-			using_stf_webrtc: true,
-			model_style: fallbackParams.modelStyle,
-			prompt: fallbackParams.promptId,
-			llm_type: fallbackParams.llmType,
-			tts_type: fallbackParams.ttsType,
-			stt_type: fallbackParams.sttType
+		sessionId = await createSessionId({
+			apiKey,
+			params: {
+				using_stf_webrtc: true,
+				model_style: fallbackParams.modelStyle,
+				prompt: fallbackParams.promptId,
+				llm_type: fallbackParams.llmType,
+				tts_type: fallbackParams.ttsType,
+				stt_type: fallbackParams.sttType
+			}
 		});
 	}
 
@@ -190,12 +196,11 @@ async function example_templateWithFallback(
  * SessionCreationError with code 'invalid_platform_type'.
  */
 async function example_creationErrorHandling(
-	apiServer: string,
 	apiKey: string,
 	templateId: string
 ): Promise<string | undefined> {
 	try {
-		return await createSessionId(apiServer, apiKey, templateId);
+		return await createSessionId({ apiKey, sessionTemplateId: templateId });
 	} catch (error) {
 		if (error instanceof DoesNotExistError) {
 			console.error(`Missing resource referenced by "${error.attr}":`, error.detail);
@@ -215,16 +220,15 @@ async function example_creationErrorHandling(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Once you have a session ID (from either method above), pass it to
+ * Once you have a session ID (from any of the methods above), pass it to
  * createSession() on the client to start using the SDK.
  *
  * This step is identical regardless of how the session was created.
  */
 async function example_clientSession(
-	apiServer: string,
 	sessionId: string
 ): Promise<Session> {
-	const session = await createSession(apiServer, sessionId, 1080, 1920, []);
+	const session = await createSession({ sessionId, width: 1080, height: 1920, clientTools: [] });
 
 	// Bind avatar video to a <video> element
 	const videoElement = document.querySelector('video') as HTMLVideoElement;

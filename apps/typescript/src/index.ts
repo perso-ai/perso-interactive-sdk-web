@@ -18,7 +18,7 @@ import {
 	type Session
 } from 'perso-interactive-sdk-web/client';
 
-import { processChat, stopSpeech } from './sdk-handlers/llm';
+import { runChatTurn, stopSpeech } from './sdk-handlers/llm';
 import { processTTS, playAudio } from './sdk-handlers/tts';
 import { startProcessSTT, stopProcessSTT, toggleSTT } from './sdk-handlers/stt';
 import { detectFormat, processSTF, formatSize, setupDropZone } from './sdk-handlers/stf';
@@ -92,7 +92,7 @@ const processComplete = async (text: string, options?: { skipSTF?: boolean }): P
 
 	appendChatBubble(text, true);
 
-	const llmResponse = await processChat(session, text, options);
+	const llmResponse = await runChatTurn(session, text, options);
 	if (llmResponse) {
 		appendChatBubble(llmResponse, false);
 	}
@@ -277,7 +277,7 @@ const executeSTF = async (): Promise<void> => {
 		executeButton.disabled = true;
 		stfStatus.innerText = 'Processing...';
 		stfStatus.className = 'status processing';
-		await processSTF(session, pendingStfFile, format);
+		await processSTF(session, pendingStfFile);
 		stfStatus.innerText = 'Completed';
 		stfStatus.className = 'status success';
 	} catch (error) {

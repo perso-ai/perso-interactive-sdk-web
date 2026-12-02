@@ -1,3 +1,3 @@
 module.exports = {
-	...require('@perso-interactive-sdk-web/prettier-config'),
+	...require('@perso-interactive-sdk-web/prettier-config')
 };

@@ -20,10 +20,9 @@
  * TTS and TTSTF both need one.
  *
  * Key method:
- *   - session.processSTF(audio, format?, message?)
+ *   - session.processSTF(audio, message?)
  *       audio:   a finished Blob, or a live source (ReadableStream /
  *                AsyncIterable) of mono 24 kHz PCM chunks
- *       format:  legacy hint, ignored — the container is detected from the bytes
  *       message: optional caption echoed on the server's `stf` response
  *       returns: resolves when the audio has been TRANSMITTED, not played
  */
@@ -51,7 +50,7 @@ import {
  * @param message - (Optional) Caption echoed on the server's stf response
  */
 async function example_stf_finishedClip(session: Session, audioFile: Blob, message: string) {
-	await session.processSTF(audioFile, undefined, message);
+	await session.processSTF(audioFile, message);
 	// Resolved = transmitted. The avatar is likely still speaking; watch
 	// ChatState.SPEAKING for playback.
 }
@@ -65,7 +64,7 @@ async function example_stf_finishedClip(session: Session, audioFile: Blob, messa
  */
 async function example_stf_clipsInOrder(session: Session, clips: Blob[]) {
 	for (const clip of clips) {
-		await session.processSTF(clip, undefined, '');
+		await session.processSTF(clip, '');
 	}
 }
 
@@ -106,7 +105,7 @@ async function example_stf_liveSource(
 	});
 
 	try {
-		await session.processSTF(chunks(), undefined, 'Avatar speaks as audio arrives.');
+		await session.processSTF(chunks(), 'Avatar speaks as audio arrives.');
 	} catch (error) {
 		// The source failing mid-utterance rejects here; audio already delivered
 		// still plays. Local faults reject too, as STFError with a code:
@@ -138,7 +137,7 @@ async function example_stf_fetchStream(session: Session, url: string, text: stri
 	});
 	if (!response.body) throw new Error('No response body');
 
-	await session.processSTF(response.body, undefined, text);
+	await session.processSTF(response.body, text);
 }
 
 /**
@@ -157,7 +156,7 @@ async function example_stf_clipsAsOneTurn(session: Session, clips: Blob[]) {
 		}
 	}
 
-	await session.processSTF(joined(), undefined, '');
+	await session.processSTF(joined(), '');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
