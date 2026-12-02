@@ -15,8 +15,8 @@ All recipes assume a session created as in
 | `session.processLLM(options)` | text → `AsyncGenerator<LLMStreamChunk>` |
 | `session.processTTS(text, options?)` | text → audio `Blob` |
 | `session.processStreamingTTS(text)` | text → PCM chunk stream (streamable voices only) |
-| `session.processSTF(audio, format?, message?)` | audio → avatar lip-sync (`Promise<void>`) |
-| `session.processTTSTF(message)` | text → TTS + STF + history + chat log |
+| `session.processSTF(audio, message?)` | audio → avatar lip-sync (`Promise<void>`) |
+| `session.processTTSTF(message)` | text → TTS + STF + chat log |
 | `session.startProcessSTT(options?)` | start microphone capture (`NON_STREAMING` only) |
 | `session.stopProcessSTT(language?)` | stop capture → transcribed text (`NON_STREAMING` only) |
 | `session.startRealtimeSTT(options?)` | start one `STREAMING` cycle; iterate with `for await` (`partial` / `utterance` / `finished`) |
@@ -29,13 +29,6 @@ All recipes assume a session created as in
 | `session.setSrc(video)` | bind remote stream to a `<video>` element |
 | `session.stopSession()` | tear down WebRTC + media |
 
-::: warning Deprecated
-`processChat()`, `processCustomChat()`, `startVoiceChat()`, and `stopVoiceChat()`
-are `@deprecated`. Prefer the step-controlled pipeline (`processLLM` →
-`processTTS` → `processSTF`) or `processTTSTF()`. See
-[Legacy](#legacy-deprecated) at the end.
-:::
-
 ## Choosing a pipeline
 
 ```
@@ -47,7 +40,7 @@ Need avatar speech?
 │   │   │   │   ├── Yes → Recipe 1 (Text chat, streaming: LLM → TTS → STF)
 │   │   │   │   │        or Recipe 2 (sequential) for debugging
 │   │   │   │   └── No  → Recipe 3 (LLM → processTTSTF)
-│   │   │   └── Voice input? wrap any of the above with Recipe 5 / 6
+│   │   │   └── Voice input? wrap with Recipe 5, or Recipe 6 (see its echo note)
 │   │   └── No (pre-written text) → Recipe 7 (processTTSTF)
 │   └── Want audio without the avatar? → Recipe 4 (streaming TTS playback)
 └── No
@@ -58,55 +51,90 @@ Need avatar speech?
 
 ## Recipe 1: Text chat, streaming (LLM → TTS → STF)
 
-Enqueues TTS/STF as each LLM chunk arrives, so the avatar starts speaking before
-the full response is generated. Lowest time-to-first-speech.
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="/pipelines/recipe-1-still.svg">
+  <img src="/pipelines/recipe-1.svg" alt="Text flows through LLM, TTS and STF to the avatar, one sentence at a time">
+</picture>
+
+Speaks each finished sentence while the LLM is still streaming, so the avatar starts
+speaking before the full response is generated. Lowest time-to-first-speech.
+
+`chunks` entries are raw stream fragments, not sentences, and `processTTS()` adds a
+period to text that does not end with `.`, `?` or `!`, so the recipe cuts the growing
+`message` at sentence
+ends instead of speaking each entry. Pass a `signal` and abort it together with
+`clearBuffer()` to stop the reply: `clearBuffer()` alone does not stop the LLM.
 
 ```ts
-async function textChatStreaming(session: Session, text: string): Promise<string> {
-  const generator = session.processLLM({ message: text });
-  const spoken: string[] = [];
+// Splits finished sentences off `text`; the unfinished tail is kept for later.
+// Japanese and Chinese end marks need no space after them.
+function takeSentences(text: string): { sentences: string[]; rest: string } {
+  const parts = text.split(/(?<=[.?!])\s+|(?<=[。？！])(?![。？！])\s*/);
+  const rest = parts.pop() ?? '';
+  return { sentences: parts, rest };
+}
+
+async function textChatStreaming(
+  session: Session,
+  text: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const message = text.trim();
+  if (message.length === 0) return ''; // processLLM() throws on ''
+
   let queue = Promise.resolve();
+  const speak = (sentence: string) => {
+    if (sentence.trim().length === 0) return;
+    queue = queue.then(async () => {
+      if (signal?.aborted) return;
+      const audioBlob = await session.processTTS(sentence);
+      if (audioBlob && !signal?.aborted) await session.processSTF(audioBlob, sentence);
+    });
+  };
+
+  let queued = 0; // characters of `message` already handed to speak()
   let full = '';
-
-  for await (const chunk of generator) {
-    if (chunk.type === 'message') {
-      full = chunk.message;
-      const fresh = chunk.chunks.slice(spoken.length);
-      spoken.push(...fresh);
-
-      for (const c of fresh) {
-        if (c.trim().length === 0) continue;
-        queue = queue.then(async () => {
-          const audioBlob = await session.processTTS(c);
-          if (audioBlob) await session.processSTF(audioBlob, undefined, c);
-        });
-      }
-    } else if (chunk.type === 'error') {
-      console.error('LLM error:', chunk.error);
-      return '';
+  for await (const chunk of session.processLLM({ message, signal })) {
+    if (chunk.type === 'error') {
+      await queue.catch(() => {}); // let already-queued speech settle first
+      throw chunk.error;
     }
+    if (chunk.type !== 'message') continue;
+    full = chunk.message;
+    const pending = full.slice(queued);
+    const { sentences, rest } = chunk.finish
+      ? { sentences: [pending], rest: '' }
+      : takeSentences(pending);
+    sentences.forEach(speak);
+    queued = full.length - rest.length;
   }
 
-  await queue;
-  return full;
+  await queue; // rejects with an STFError if a turn failed
+  return full; // throws an LLMError or STFError: callers wrap it in try/catch
 }
 ```
 
 `processSTF()` always streams: the clip is decoded in the browser and sent as PCM,
-so lip-sync starts before the whole clip is transmitted. The second argument is a
-legacy format hint and is **ignored** (the container is detected from the bytes);
-the call resolves with `void`.
+so lip-sync starts before the whole clip is transmitted. The container is detected
+from the bytes, so no format is passed; the call resolves with `void`.
 
 Best for: production text chat with low-latency avatar response.
 
 ## Recipe 2: Text chat, sequential (LLM → TTS → STF)
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="/pipelines/recipe-2-still.svg">
+  <img src="/pipelines/recipe-2.svg" alt="Text flows through LLM, then TTS, then STF to the avatar">
+</picture>
 
 Collects the whole LLM response first, then speaks it. Simpler to reason about
 when debugging or when you post-process the text before speaking.
 
 ```ts
 async function textChatSequential(session: Session, text: string) {
-  const generator = session.processLLM({ message: text });
+  const message = text.trim();
+  if (message.length === 0) return; // processLLM() throws on ''
+  const generator = session.processLLM({ message });
   let response = '';
 
   for await (const chunk of generator) {
@@ -116,7 +144,7 @@ async function textChatSequential(session: Session, text: string) {
   if (response.trim().length === 0) return;
 
   const audioBlob = await session.processTTS(response);
-  if (audioBlob) await session.processSTF(audioBlob, undefined, response);
+  if (audioBlob) await session.processSTF(audioBlob, response); // rejects on STF failure
 }
 ```
 
@@ -124,18 +152,25 @@ Best for: debugging, or transforming the LLM response before speaking.
 
 ## Recipe 3: Text chat via TTSTF (LLM → processTTSTF)
 
-`processTTSTF()` handles TTS, STF, history, and chat log in one call. Use it when
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="/pipelines/recipe-3-still.svg">
+  <img src="/pipelines/recipe-3.svg" alt="Text flows through LLM, then processTTSTF to the avatar">
+</picture>
+
+`processTTSTF()` handles TTS, STF, and the chat log in one call. Use it when
 you do not need separate control over the TTS and STF steps.
 
 Call it once with the finished response. Each `processTTSTF()` call appends its own
-assistant entry to the history and chat log and speaks as one turn, so feeding it
+assistant entry to the chat log (not to `getMessageHistory()`) and speaks as one turn, so feeding it
 partial LLM chunks would split one reply into many fragmented entries — collect the
-response first. (When you do want to speak each chunk as it arrives, use Recipe 1,
-which controls TTS and STF directly.)
+response first. (When you want speech to start while the reply is still streaming,
+use Recipe 1, which speaks each finished sentence through TTS and STF directly.)
 
 ```ts
 async function textChatTTSTF(session: Session, text: string) {
-  const generator = session.processLLM({ message: text });
+  const message = text.trim();
+  if (message.length === 0) return; // processLLM() throws on ''
+  const generator = session.processLLM({ message });
   let response = '';
 
   for await (const chunk of generator) {
@@ -151,31 +186,40 @@ Best for: the common case — speak the AI response without touching the audio.
 
 ## Recipe 4: Streaming TTS playback (audio only, no avatar)
 
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="/pipelines/recipe-4-still.svg">
+  <img src="/pipelines/recipe-4.svg" alt="Text flows through streaming TTS to audio playback">
+</picture>
+
 `processStreamingTTS()` resolves as soon as the stream is established and yields
-PCM chunks, so you can play speech through Web Audio without the avatar. It
-requires a voice whose TTS type reports `streamable: true`; every other case
-rejects with `TTSNotStreamableError` before any request goes out, so fall back to
-`processTTS()`.
+PCM chunks, so you can play speech through Web Audio without the avatar. Create
+the session with a streamable voice — a `getTTSs()` entry whose `streamable` is
+`true` (pass its `name` as `tts_type`), or create the session from a session
+template whose `tts_type.streamable` is `true`. Any other session — or one that
+could not be read — rejects with `TTSNotStreamableError` before any request goes
+out. That is usually a setup error; after a failed read, a later call may
+succeed.
 
 ```ts
 import { PcmStreamDecoder, TTSNotStreamableError } from 'perso-interactive-sdk-web/client';
 
 async function speakStreaming(session: Session, text: string) {
+  let stream;
   try {
-    const stream = await session.processStreamingTTS(text);
-    if (!stream) return;
-    const decoder = new PcmStreamDecoder();
-    for await (const chunk of stream) {
-      const samples = decoder.decode(chunk); // Float32Array in [-1, 1]
-      // feed `samples` to playback at `stream.sampleRate` (24000, mono)
-    }
+    stream = await session.processStreamingTTS(text);
   } catch (error) {
     if (error instanceof TTSNotStreamableError) {
-      const audioBlob = await session.processTTS(text); // works on every voice
-      // play `audioBlob`
-    } else {
-      throw error;
+      // Usually a setup error: create the session with a tts_type whose `streamable` is true.
+      console.error(`TTS type ${error.ttsType ?? 'unknown'} cannot stream`);
     }
+    throw error;
+  }
+  if (!stream) return;
+
+  const decoder = new PcmStreamDecoder();
+  for await (const chunk of stream) {
+    const samples = decoder.decode(chunk); // Float32Array in [-1, 1]
+    // feed `samples` to playback at `stream.sampleRate` (24000, mono)
   }
 }
 ```
@@ -191,18 +235,40 @@ Best for: voice-only playback, or driving your own audio UI.
 
 ## Recipe 5: Voice chat, press-to-talk (STT → LLM → speech)
 
-For a `NON_STREAMING` session, record an utterance, transcribe it on stop, then
-reuse any text-chat recipe.
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="/pipelines/recipe-5-still.svg">
+  <img src="/pipelines/recipe-5.svg" alt="Voice flows through STT, LLM, TTS and STF to the avatar">
+</picture>
+
+For a `NON_STREAMING` session, start recording when the button is pressed, and
+transcribe and answer when it is released. Any text-chat recipe works for the
+answer; this one uses Recipe 1 with a new `AbortController` per turn.
 
 ```ts
-async function voiceChat(session: Session) {
-  await session.startProcessSTT({ language: 'en' });
-  // ... user speaks; call on button release or voice-activity detection ...
-  const userText = await session.stopProcessSTT();
-  if (userText.trim().length === 0) return;
+let turn: AbortController | null = null;
+let recording: Promise<void> | null = null;
 
-  await textChatStreaming(session, userText); // or textChatTTSTF(...)
-}
+talkButton.onpointerdown = () => {
+  turn?.abort(); // talking over the avatar cancels the reply in flight
+  recording = session.clearBuffer().then(() => session.startProcessSTT({ language: 'en' }));
+  recording.catch(() => {}); // a failed start is reported on release
+};
+
+talkButton.onpointerup = async () => {
+  const started = recording;
+  recording = null;
+  if (!started) return;
+  const current = new AbortController();
+  turn = current;
+  try {
+    await started; // the mic may still be opening, e.g. behind a permission prompt
+    const userText = await session.stopProcessSTT();
+    if (userText.trim().length === 0) return;
+    await textChatStreaming(session, userText, current.signal);
+  } catch (error) {
+    console.error('Voice turn failed:', error); // STTError, LLMError or STFError
+  }
+};
 ```
 
 For a `STREAMING` session, use `startRealtimeSTT()` — the transcript and interim
@@ -214,7 +280,14 @@ async function voiceChatStreaming(session: Session) {
   button.onpointerup = () => stt.stop();
   for await (const event of stt) {
     if (event.type === 'partial') showInterim(event.text);
-    if (event.type === 'utterance') await textChatStreaming(session, event.text);
+    if (event.type !== 'utterance') continue;
+    const current = new AbortController();
+    turn = current; // the same `turn` as above, so the stop button ends this reply too
+    try {
+      await textChatStreaming(session, event.text, current.signal); // one failed turn keeps the cycle open
+    } catch (error) {
+      console.error('Turn failed:', error);
+    }
   }
 }
 ```
@@ -225,6 +298,11 @@ Best for: push-to-talk voice conversation.
 
 ## Recipe 6: Continuous voice (end-of-turn detection)
 
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="/pipelines/recipe-6-still.svg">
+  <img src="/pipelines/recipe-6.svg" alt="Each utterance flows through STT, LLM, then processTTSTF to the avatar">
+</picture>
+
 When the STT type sets `end_of_turn_detection`, use `startRealtimeSTT()` — the
 microphone stays open and each committed utterance arrives as an `utterance` event.
 Stop the cycle explicitly with `stt.stop()`.
@@ -234,7 +312,10 @@ const stt = session.startRealtimeSTT({ language: 'ko' });
 endButton.onclick = () => stt.stop();
 for await (const event of stt) {
   if (event.type === 'utterance') {
-    for await (const chunk of session.processLLM({ message: event.text })) {
+    const message = event.text.trim();
+    if (message.length === 0) continue; // processLLM() throws on ''
+    for await (const chunk of session.processLLM({ message })) {
+      if (chunk.type === 'error') { console.error('LLM error:', chunk.error); break; }
       if (chunk.type === 'message' && chunk.finish) session.processTTSTF(chunk.message);
     }
   }
@@ -243,6 +324,13 @@ for await (const event of stt) {
 
 Branch your UI on `end_of_turn_detection` (a live mic indicator instead of a
 press-and-hold button), not on `mode`.
+
+Echo: with the microphone always open, the avatar's own voice can come back as an
+utterance. The SDK drops an utterance that closely matches one of the last three
+lines spoken through `processTTSTF()` (as above), and never drops one shorter than
+three words. Words are counted by spaces, so Japanese or Chinese text without spaces
+is never dropped. Speech from Recipe 1 or 2 (`processSTF()`) is not compared, so if you
+answer with those here, rely on the browser's echo cancellation or headphones.
 
 If the loop `await`s `processLLM` inside the `utterance` handler (as shown in
 Recipe 6), turns are serial — the next utterance is not picked up until the previous
@@ -254,15 +342,28 @@ Best for: hands-free, always-listening conversation.
 
 ## Recipe 7: Direct speech (processTTSTF)
 
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="/pipelines/recipe-7-still.svg">
+  <img src="/pipelines/recipe-7.svg" alt="Pre-written text flows through processTTSTF to the avatar">
+</picture>
+
 The avatar speaks pre-written text with no LLM involved.
 
 ```ts
 session.processTTSTF('Welcome! How can I help you today?');
 ```
 
+The line is added to the chat log but is not part of what `processLLM()` sees; put
+anything the LLM must know in the prompt.
+
 Best for: intro messages, announcements, scripted content.
 
 ## Recipe 8: STT only (speech → text)
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="/pipelines/recipe-8-still.svg">
+  <img src="/pipelines/recipe-8.svg" alt="Voice flows through STT to text">
+</picture>
 
 Transcribe speech without any avatar output.
 
@@ -297,6 +398,11 @@ Best for: speech input for search, forms, or custom processing.
 
 ## Recipe 9: LLM only (text → AI response)
 
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="/pipelines/recipe-9-still.svg">
+  <img src="/pipelines/recipe-9.svg" alt="Text flows through LLM to text">
+</picture>
+
 Get an AI response without speaking it.
 
 ```ts
@@ -312,6 +418,11 @@ async function askLLM(session: Session, message: string): Promise<string> {
 Best for: text-only chat, background AI queries.
 
 ## Recipe 10: LLM with tool-call observation
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="/pipelines/recipe-10-still.svg">
+  <img src="/pipelines/recipe-10.svg" alt="Text flows through LLM, a client tool, and back through LLM to text">
+</picture>
 
 Watch tool calls and results as the LLM streams. Client tools are registered on
 `createSession()` via `clientTools`; see [Client tools](/guide/getting-started#client-tools-—-chattool).
@@ -348,11 +459,8 @@ import {
   createSession,
   getSessionInfo,
   ChatState,
-  ApiError,
-  LLMError,
-  LLMStreamingResponseError,
+  STFError,
   TTSError,
-  TTSDecodeError,
   type Session,
 } from 'perso-interactive-sdk-web/client';
 
@@ -361,7 +469,6 @@ const session = await createSession({
   sessionId,
   width: 1920,
   height: 1080,
-  clientTools: [],
 });
 
 // 2. Bind the avatar video
@@ -382,16 +489,13 @@ unsubs.push(
   }),
 );
 
+// Failures reported after a call has returned (TTS, processTTSTF, STF server
+// rejections). A dropped connection fires onClose() below instead, and LLM
+// failures arrive as `error` chunks from processLLM().
 session.setErrorHandler((err: Error) => {
-  if (err instanceof LLMError) {
-    if (err.underlyingError instanceof ApiError) console.error('LLM API error:', err.underlyingError);
-    else if (err.underlyingError instanceof LLMStreamingResponseError)
-      console.error('LLM streaming error:', err.underlyingError.description);
-  } else if (err instanceof TTSError) {
-    if (err.underlyingError instanceof ApiError) console.error('TTS API error:', err.underlyingError);
-    else if (err.underlyingError instanceof TTSDecodeError)
-      console.error('TTS decode error:', err.underlyingError.description);
-  }
+  if (err instanceof TTSError) console.error('TTS error:', err.code, err.underlyingError);
+  else if (err instanceof STFError) console.error('STF error:', err.code);
+  else console.error('Session error:', err);
 });
 
 session.onClose((manualClosed: boolean) => {
@@ -402,8 +506,20 @@ session.onClose((manualClosed: boolean) => {
   }
 });
 
-// 4. Drive interaction with any recipe above, e.g.
-//    await textChatStreaming(session, 'Hello!');
+// 4. Drive interaction with any recipe above. Create a new AbortController for
+//    every turn (an aborted one cannot be reused: processLLM() would end at once),
+//    keep it where the stop button can reach it, and catch what the turn throws:
+let turn: AbortController | null = null;
+async function send(text: string) {
+  turn?.abort();
+  const current = new AbortController();
+  turn = current;
+  try {
+    await textChatStreaming(session, text, current.signal);
+  } catch (error) {
+    console.error('Turn failed:', error);
+  }
+}
 
 // 5. Cleanup on unmount
 unsubs.forEach((fn) => fn());
@@ -412,18 +528,30 @@ session.stopSession();
 
 `clearBuffer()` is what a "stop speaking" button calls: it drops audio the avatar
 has not spoken yet and stops a live source `processSTF()` is still consuming, so a
-barged-in turn ends instead of queueing behind the old one.
+barged-in turn ends instead of queueing behind the old one. It does not stop a
+`processLLM()` stream, which keeps generating and adds the unheard reply to the LLM
+history, or the sentences an app still has queued, so the stop button should also
+abort the turn's `signal`:
+
+```ts
+stopButton.onclick = () => {
+  turn?.abort(); // the current turn's AbortController from step 4
+  void session.clearBuffer();
+};
+```
 
 ## Error handling
 
-Every recipe may surface errors. Use `setErrorHandler` for pipeline errors, and
-catch the throwing calls (`processStreamingTTS`, `stopProcessSTT`) directly.
+Every recipe may surface errors. LLM failures arrive as `error` chunks from
+`processLLM()`. Catch the calls that throw or reject (`processLLM` on an empty
+message, `processSTF`, `processStreamingTTS`, `stopProcessSTT`) directly, and use
+`setErrorHandler` for failures reported after a call has returned.
 
 | Error | Underlying / meaning |
 | --- | --- |
-| `LLMError` | wraps `ApiError` (request failed) or `LLMStreamingResponseError` (streaming/server error); `.code` carries the LLM protocol error code |
-| `TTSError` | wraps `ApiError` (request failed) or `TTSDecodeError` (audio decode failed); `.code` carries the TTS protocol error code |
-| `TTSNotStreamableError` | `processStreamingTTS()` on a non-streamable voice — fall back to `processTTS()` |
+| `LLMError` | yielded as an `error` chunk from `processLLM()`; `.code` carries the LLM protocol error code or the connection reason |
+| `TTSError` | wraps `ApiError` (request failed); `.code` carries the TTS protocol error code |
+| `TTSNotStreamableError` | `processStreamingTTS()` on a session without a confirmed streamable `tts_type` — create it with a `tts_type` whose `streamable` is `true` |
 | `STTError` | STT request failed (`code` names the cause) |
 | `STFError` | avatar lip-sync (STF) failed |
 | `ApiError` | a REST call returned a non-2xx response |
@@ -442,17 +570,3 @@ try {
   else { /* microphone denied or other browser error */ }
 }
 ```
-
-## Legacy (deprecated)
-
-::: warning Deprecated
-These predate the step-controlled pipeline and are kept only for backward
-compatibility. New integrations should not use them.
-:::
-
-- `processChat(message)` — runs LLM → TTS → lip-sync internally with nothing
-  exposed between steps. Use Recipe 1 or Recipe 3 instead.
-- `processCustomChat(message)` — use `processTTSTF()` and manage history with
-  `getMessageHistory()`.
-- `startVoiceChat()` / `stopVoiceChat()` — use `startProcessSTT()` /
-  `stopProcessSTT()` (Recipe 5).

@@ -1,31 +1,34 @@
 import type { Session } from 'perso-interactive-sdk-web/client';
 
+let reply = new AbortController();
+
 async function synthesizeChunk(
 	session: Session,
 	chunk: string,
+	signal: AbortSignal,
 	options?: { skipSTF?: boolean }
 ): Promise<void> {
+	if (signal.aborted) return;
 	const audioBlob = await session.processTTS(chunk);
+	if (signal.aborted) return;
 	if (!audioBlob) {
 		console.warn('TTS returned no audio for chunk');
 		return;
 	}
 	if (!options?.skipSTF) {
-		// processTTS returns the raw TTS bytes (no resample by default), so the
-		// blob may be MP3 or WAV depending on what the TTS provider produced.
-		// Hardcoding 'wav' makes the server reject/mis-decode MP3 payloads and
-		// can destabilize the WebRTC session.
-		await session.processSTF(audioBlob, audioBlob.type, chunk);
+		// The blob may be MP3 or WAV; processSTF detects the container from the bytes.
+		await session.processSTF(audioBlob, chunk);
 	}
 }
 
 /** Sequential: collects all LLM chunks first, then runs TTS/STF one by one. Simpler flow, useful for debugging. */
-export async function processChat(
+export async function runChatTurn(
 	session: Session,
 	text: string,
 	options?: { skipSTF?: boolean }
 ): Promise<string> {
-	const llmGenerator = session.processLLM({ message: text });
+	const signal = reply.signal;
+	const llmGenerator = session.processLLM({ message: text, signal });
 	const messageChunks: string[] = [];
 	let finished = false;
 
@@ -50,19 +53,20 @@ export async function processChat(
 
 	for (const c of messageChunks) {
 		if (c.trim().length === 0) continue;
-		await synthesizeChunk(session, c, options);
+		await synthesizeChunk(session, c, signal, options);
 	}
 
 	return llmResponse;
 }
 
 /** Streaming: enqueues TTS/STF via promise chain as LLM chunks arrive. Lower time-to-first-speech, suited for production. */
-export async function processChatStreaming(
+export async function runChatTurnStreaming(
 	session: Session,
 	text: string,
 	options?: { skipSTF?: boolean }
 ): Promise<string> {
-	const llmGenerator = session.processLLM({ message: text });
+	const signal = reply.signal;
+	const llmGenerator = session.processLLM({ message: text, signal });
 	const messageChunks: string[] = [];
 	let queue = Promise.resolve();
 	let finished = false;
@@ -76,7 +80,7 @@ export async function processChatStreaming(
 
 			for (const c of newChunks) {
 				if (c.trim().length === 0) continue;
-				queue = queue.then(() => synthesizeChunk(session, c, options));
+				queue = queue.then(() => synthesizeChunk(session, c, signal, options));
 			}
 		} else if (chunk.type === 'error') {
 			console.error('LLM error:', chunk.error);
@@ -97,9 +101,13 @@ export async function processChatStreaming(
 }
 
 export async function sendChat(session: Session, message: string): Promise<string> {
-	return processChatStreaming(session, message);
+	return runChatTurnStreaming(session, message);
 }
 
 export async function stopSpeech(session: Session): Promise<void> {
+	// clearBuffer() stops only what the avatar is already saying. Aborting the
+	// reply also ends the LLM stream and drops the sentences still queued here.
+	reply.abort();
+	reply = new AbortController();
 	await session.clearBuffer();
 }

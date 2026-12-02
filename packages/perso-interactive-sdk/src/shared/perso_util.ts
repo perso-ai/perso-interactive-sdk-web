@@ -3,16 +3,14 @@ import type {
 	BackgroundImage,
 	Document,
 	LLMType,
+	InteractiveAgentConfig,
 	MCPServer,
 	ModelStyle,
 	Prompt,
-	STTResponse,
 	STTType,
 	SessionInfo,
 	SessionTemplate,
 	TextNormalizationConfig,
-	TTSOutputFormat,
-	TTSResponse,
 	TTSType
 } from './types';
 
@@ -177,38 +175,6 @@ export class PersoUtil {
 		const response = await promise;
 
 		return await this.parseJson(response);
-	}
-
-	/**
-	 * Sends text to the TTS API and returns the synthesized audio.
-	 * @param apiServer Perso Interactive API Server
-	 * @param params Session ID and text to synthesize.
-	 * @returns JSON with Base64 audio, the resolved locale and the normalized text.
-	 * {
-	 *   "audio": string,
-	 *   "locale": string,
-	 *   "normalized_text": string
-	 * }
-	 */
-	static async makeTTS(
-		apiServer: string,
-		{
-			sessionId,
-			text,
-			locale,
-			output_format
-		}: { sessionId: string; text: string; locale?: string; output_format?: TTSOutputFormat }
-	): Promise<TTSResponse> {
-		const body: Record<string, string> = { text };
-		if (locale) body.locale = locale;
-		if (output_format) body.output_format = output_format;
-
-		const response = await fetch(`${apiServer}/api/v1/session/${sessionId}/tts/`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(body)
-		});
-		return (await this.parseJson(response)) as TTSResponse;
 	}
 
 	/**
@@ -377,6 +343,20 @@ export class PersoUtil {
 		return await this.parseJson(response);
 	}
 
+	static async getInteractiveAgentConfigs(
+		apiServer: string,
+		apiKey: string
+	): Promise<InteractiveAgentConfig[]> {
+		const response = await fetch(`${apiServer}/api/v1/interactive_agent_config/`, {
+			headers: {
+				'PersoLive-APIKey': apiKey
+			},
+			method: 'GET'
+		});
+
+		return await this.parseJson(response);
+	}
+
 	/**
 	 * @param apiServer Perso Interactive API Server
 	 * @param apiKey Perso Interactive API Key
@@ -406,82 +386,6 @@ export class PersoUtil {
 			})
 		});
 		await this.parseJson(response);
-	}
-
-	/**
-	 * Sends audio data to the STT API endpoint for speech-to-text conversion.
-	 * @param apiServer Perso Interactive API Server
-	 * @param sessionId Session ID for the current session
-	 * @param audioFile Audio file (WAV format)
-	 * @param language Optional language code (e.g., 'ko', 'en')
-	 * @returns STTResponse with only the transcribed text.
-	 *
-	 * The server returns additional fields (e.g., `language`, `normalized_text`)
-	 * which are intentionally not exposed by the SDK.
-	 *
-	 * @deprecated The SDK now transcribes over the session WebSocket
-	 * (`stt.request`); `Session.stopProcessSTT()` / `transcribeAudio()` no longer
-	 * call this. Kept for backward compatibility and will be removed in a future
-	 * major version.
-	 */
-	static async makeSTT(
-		apiServer: string,
-		sessionId: string,
-		audioFile: File,
-		language?: string
-	): Promise<STTResponse> {
-		const formData = new FormData();
-		formData.append('audio', audioFile);
-		if (language) {
-			formData.append('language', language);
-		}
-
-		const response = await fetch(`${apiServer}/api/v1/session/${sessionId}/stt/`, {
-			method: 'POST',
-			body: formData
-		});
-
-		const data = (await this.parseJson(response)) as { text: string };
-		return { text: data.text };
-	}
-
-	/**
-	 * Initiates an LLM streaming request and returns the response body reader.
-	 * @param apiServer Perso Interactive API Server
-	 * @param sessionId Session ID for the current session
-	 * @param body Request body containing messages and tools
-	 * @param signal Optional AbortSignal to cancel the request
-	 * @returns ReadableStreamDefaultReader for SSE streaming response
-	 * @throws ApiError when response is not ok
-	 *
-	 * @deprecated The SDK now runs LLM turns over the session WebSocket
-	 * (`llm.request`); `Session.processLLM()` no longer calls this. Kept for
-	 * backward compatibility and will be removed in a future major version.
-	 */
-	static async makeLLM(
-		apiServer: string,
-		sessionId: string,
-		body: { messages: Array<object>; tools: Array<object> },
-		signal?: AbortSignal
-	): Promise<ReadableStreamDefaultReader<Uint8Array>> {
-		const response = await fetch(`${apiServer}/api/v1/session/${sessionId}/llm/v2/`, {
-			body: JSON.stringify(body),
-			headers: { 'Content-Type': 'application/json' },
-			method: 'POST',
-			signal
-		});
-
-		if (!response.ok) {
-			const json = await response.json();
-			const error = json.errors?.[0] ?? {
-				code: 'UNKNOWN_ERROR',
-				detail: `Server returned status ${response.status} with no error details`,
-				attr: null
-			};
-			throw new ApiError(response.status, error.code, error.detail, error.attr);
-		}
-
-		return response.body!.getReader();
 	}
 
 	/**

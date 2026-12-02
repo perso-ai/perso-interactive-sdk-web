@@ -1,6 +1,6 @@
 # Perso Interactive SDK Sample (Typescript)
 
-Static HTML/TypeScript implementation of the Perso Interactive SDK demo. TypeScript version of the Vanilla demo with full type support, keeping the UI logic in `src/index.ts`.
+Static HTML/TypeScript implementation of the Perso Interactive SDK demo, keeping the UI logic in `src/index.ts`.
 
 ## File map
 
@@ -17,7 +17,7 @@ pnpm install
 pnpm typescript
 ```
 
-> **Security Warning**: This demo calls `createSessionId` directly in the browser (`src/index.ts`) for convenience only, which exposes your API key to anyone who opens the page. Never do this in production — create sessions server-side and pass only the `sessionId` to the client, as the `apps/svelte` and `apps/nextjs` demos do.
+> **Security Warning**: This demo calls `createSessionId` directly in the browser (`src/index.ts`) for convenience only, which exposes your API key to anyone who opens the page. Never do this in production — create sessions server-side and pass only the `sessionId` to the client, as the `apps/nextjs` demo does.
 
 When the page loads:
 

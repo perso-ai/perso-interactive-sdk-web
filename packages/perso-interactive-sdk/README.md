@@ -2,10 +2,6 @@
 
 WebRTC-based real-time interactive AI avatar SDK for web applications.
 
-> **API server:** Use `https://platform.perso.ai` as the Perso Interactive API server URL.
->
-> Legacy `https://live-api.perso.ai` remains backward-compatible.
-
 ## Installation
 
 ```bash
@@ -23,6 +19,7 @@ pnpm add perso-interactive-sdk-web
 
 Upgrading from an earlier version? See the migration guide in the API reference:
 
+- [Migrating from 1.8.x](https://github.com/perso-ai/perso-interactive-sdk-web/blob/master/core/api-docs.md#migrating-from-18x)
 - [Migrating from 1.7.x](https://github.com/perso-ai/perso-interactive-sdk-web/blob/master/core/api-docs.md#migrating-from-17x)
 - [Migrating from 1.6.x](https://github.com/perso-ai/perso-interactive-sdk-web/blob/master/core/api-docs.md#migrating-from-16x)
 
@@ -77,8 +74,6 @@ app.post("/api/session", async (req, res) => {
         // stt_text_normalization_config: "<textnormalizationconfig_id>", // optional
         // stt_text_normalization_locale: "ko", // optional
       },
-      // apiServer defaults to "https://platform.perso.ai".
-      // Pass it explicitly to point at another environment (e.g., stage).
     });
     res.json({ sessionId });
   } catch (error) {
@@ -104,15 +99,9 @@ app.post("/api/session-from-template", async (req, res) => {
 app.listen(3000, () => console.log("Server running on port 3000"));
 ```
 
-> **Two call styles supported.** Every SDK function shown above also accepts the
-> classic positional form `createSessionId(apiServer, apiKey, params)` for
-> backward compatibility. New code should prefer the **object form** — it lets
-> you omit `apiServer` (defaults to `https://platform.perso.ai`) and is easier
-> to read at call sites.
-
 #### Using a SessionTemplate
 
-If you have pre-configured session templates, pass the template ID directly instead of assembling params manually:
+If you have pre-configured session templates, pass the template ID directly instead of assembling params manually. The server copies the whole template into the session:
 
 ```javascript
 const sessionId = await createSessionId({
@@ -120,6 +109,8 @@ const sessionId = await createSessionId({
   sessionTemplateId: "<sessiontemplate_id>",
 });
 ```
+
+To let an interactive agent from the Perso AI backoffice run the conversation in place of `llm_type` and `prompt`, see [Using an interactive agent](#using-an-interactive-agent).
 
 #### Listing available resources from the server
 
@@ -133,28 +124,6 @@ app.get("/api/settings", async (req, res) => {
   res.json(settings); // { llms, ttsTypes, sttTypes, modelStyles, ... }
 });
 ```
-
-#### Stage / custom API server
-
-Every object-form call accepts an optional `apiServer`. Omit it for production
-(defaults to `https://platform.perso.ai`), or pass an explicit URL to point at
-a non-production environment. The SDK trims trailing slashes for you.
-
-```javascript
-const { DEFAULT_API_SERVER, getAllSettings } = require(
-  "perso-interactive-sdk-web/server"
-);
-
-DEFAULT_API_SERVER; // "https://platform.perso.ai"
-
-const stageSettings = await getAllSettings({
-  apiKey: API_KEY,
-  apiServer: "https://stage-platform.perso.ai",
-});
-```
-
-The same `DEFAULT_API_SERVER` constant is also re-exported from
-`perso-interactive-sdk-web/client`.
 
 > ⚠️ **Security Warning**: Never use `createSessionId` on the client-side in production. Exposing your API key in browser code can lead to unauthorized access and quota abuse. Always create sessions on the server and pass only the `sessionId` to the client.
 
@@ -214,7 +183,7 @@ const sessionId = await fetch("/api/session", { method: "POST" })
   .then((res) => res.json())
   .then((data) => data.sessionId);
 
-// Create a session (apiServer defaults to https://platform.perso.ai)
+// Create a session
 const session = await createSession({
   sessionId,
   width: 1920,
@@ -246,31 +215,41 @@ session.subscribeChatLog((chatLog) => {
 Full pipeline with individual step control. Use this when you need to handle each stage (LLM response, TTS audio, avatar animation) separately.
 
 ```typescript
-// 1. Get LLM response
-const llmGenerator = session.processLLM({ message: "Hello!" });
-let llmResponse = "";
-for await (const chunk of llmGenerator) {
-  if (chunk.type === "message" && chunk.finish) {
-    llmResponse = chunk.message;
+try {
+  // 1. Get LLM response — failures arrive as `error` chunks, not via setErrorHandler
+  const llmGenerator = session.processLLM({ message: "Hello!" });
+  let llmResponse = "";
+  for await (const chunk of llmGenerator) {
+    if (chunk.type === "error") throw chunk.error;
+    if (chunk.type === "message" && chunk.finish) {
+      llmResponse = chunk.message;
+    }
   }
-}
 
-// 2. Convert text to speech
-const audioBlob = await session.processTTS(llmResponse);
+  // 2. Convert text to speech (a TTS failure resolves `undefined` and goes to setErrorHandler)
+  const audioBlob = await session.processTTS(llmResponse);
 
-// 3. Animate avatar with audio — decoded locally and streamed to the server,
-//    so the avatar starts speaking before the whole clip has been transmitted
-if (audioBlob) {
-  await session.processSTF(audioBlob, undefined, llmResponse);
+  // 3. Animate avatar with audio — decoded locally and streamed to the server,
+  //    so the avatar starts speaking before the whole clip has been transmitted.
+  //    Rejects with an STFError on failure.
+  if (audioBlob) {
+    await session.processSTF(audioBlob, llmResponse);
+  }
+} catch (error) {
+  console.error("Chat turn failed:", error);
 }
 ```
+
+`processLLM()` throws on an empty `message`, so trim and check user input first. To stop a reply, pass a `signal` to `processLLM()` and abort it together with `clearBuffer()`: `clearBuffer()` alone stops the speech but not the LLM. An aborted stream still ends with a `finish` chunk holding the partial reply, so check `signal.aborted` before speaking it.
 
 With voice input (STT → LLM → TTS → STF):
 
 ```typescript
 await session.startProcessSTT();
 const text = await session.stopProcessSTT();
-// Pass `text` to the processLLM pipeline above
+if (text.trim()) {
+  // Pass `text` to the processLLM pipeline above
+}
 ```
 
 #### Streaming TTS
@@ -280,50 +259,58 @@ synthesis completes. `processStreamingTTS()` resolves as soon as the stream is
 established and hands back a stream of PCM chunks, so playback can start on the
 first chunk.
 
-**`processStreamingTTS()` requires a streamable voice.** The SDK reads the
-session row once when the session is created and checks `tts_type.streamable`.
-Unless it is `true` the call rejects with `TTSNotStreamableError` before any
-request goes out — the TTS type is fixed for the session's lifetime, so no retry
-or error handler can make that session stream. A confirmed `true` is required:
-`false`, `null`, an absent field, a session created without TTS, and a row the
-SDK could not read all reject, because a request built on an unconfirmed flag
-can only fail later and less clearly. A failed lookup is not cached, so the next
-call reads the row again.
+**`processStreamingTTS()` requires a session created with a streamable voice.**
+Pick `tts_type` from the `getTTSs()` entries whose `streamable` is `true` and
+pass the entry's `name`, or create the session from a session template whose
+`tts_type.streamable` is `true`:
 
-`processTTS()` is never gated this way — it works on every voice and is the
-fallback.
+```javascript
+// Server side, next to session creation
+const { getTTSs } = require("perso-interactive-sdk-web/server");
 
-The flag is server-side data and **can differ per environment for the same
-voice**. Read the value for the environment you target with
-`getSessionInfo({ sessionId })` before assuming a voice can stream there.
+async function listStreamableVoices() {
+  const ttsTypes = await getTTSs({ apiKey: API_KEY });
+  return ttsTypes.filter((tts) => tts.streamable === true);
+}
+```
+
+On any other session the call rejects with `TTSNotStreamableError` before any
+request goes out. A session without a streamable voice keeps its TTS setup for
+its lifetime, so no retry or error handler can make it stream: create the
+session with a streamable voice as above. The call also rejects when the session
+could not be read; a later call may then succeed.
 
 ```typescript
 import { PcmStreamDecoder, TTSNotStreamableError } from 'perso-interactive-sdk-web/client';
 
+let stream;
 try {
-  const stream = await session.processStreamingTTS('Hello, world!');
-  if (stream) {
-    const decoder = new PcmStreamDecoder();
-    for await (const chunk of stream) {
-      const samples = decoder.decode(chunk); // Float32Array, [-1, 1]
-      // feed `samples` to playback at `stream.sampleRate` (24000, mono)
-    }
-  }
+  stream = await session.processStreamingTTS('Hello, world!');
 } catch (error) {
   if (error instanceof TTSNotStreamableError) {
-    // This session's voice cannot stream — the one-shot path works on every voice
-    const audioBlob = await session.processTTS('Hello, world!');
+    // Usually a setup error: create the session with a tts_type whose `streamable` is true.
+    console.error(`TTS type ${error.ttsType ?? 'unknown'} cannot stream`);
+  }
+  throw error;
+}
+
+if (stream) {
+  const decoder = new PcmStreamDecoder();
+  for await (const chunk of stream) {
+    const samples = decoder.decode(chunk); // Float32Array, [-1, 1]
+    // feed `samples` to playback at `stream.sampleRate` (24000, mono)
   }
 }
 ```
 
-On a streamable voice `processTTS()` synthesizes progressively and reassembles
-the audio internally, so synthesis and download overlap and the clip is ready
-sooner. That is an internal detail: the return value is a single `Blob` either
-way, and existing callers need no change. This path carries PCM only, so an
-`output_format` other than `pcm`/`pcm_24000` — and any non-streamable voice —
-keeps the one-shot `POST /tts/` endpoint, which is the only one that produces
-containers (mp3/wav).
+`processTTS()` works on every voice, but it returns the whole clip at once, so
+it does not replace a stream.
+
+On a streamable voice `processTTS()` returns a WAV clip; on any other voice it
+returns the requested `output_format` (MP3 by default). The return value is a
+single `Blob` either way. A streamable voice accepts only `pcm`/`pcm_24000`, so
+any other `output_format` on one fails with a `TTSError`; omit
+`output_format` there to get WAV.
 
 Two things the chunks cannot tell you, which is why the SDK carries them:
 
@@ -375,7 +362,10 @@ const stt = session.startRealtimeSTT({ language: 'ko' });
 endButton.onclick = () => stt.stop();
 for await (const event of stt) {
   if (event.type === 'utterance') {
-    for await (const chunk of session.processLLM({ message: event.text })) {
+    const message = event.text.trim();
+    if (message.length === 0) continue; // processLLM() throws on ''
+    for await (const chunk of session.processLLM({ message })) {
+      if (chunk.type === 'error') { console.error('LLM error:', chunk.error); break; }
       if (chunk.type === 'message' && chunk.finish) session.processTTSTF(chunk.message);
     }
   }
@@ -386,12 +376,10 @@ With `end_of_turn_detection`, the microphone stays open for the whole conversati
 so the UI needs a live indicator rather than a press-and-hold button.
 `mode` picks the call; `end_of_turn_detection` then shapes the UI.
 The SDK always requests echo cancellation from the browser. With `end_of_turn_detection`
-it also discards committed utterances that closely match what the avatar just spoke,
-so its own voice is not fed back into the LLM.
-
-> Streaming STT requires a backend serving `/api/v1/settings/stt_type/v2/`.
-> Against an older server every STT type is treated as `NON_STREAMING`.
-> Since SDK 1.8.0 it also needs server 2026.09.06 or later (`realtime_stt.*` frames).
+it also discards committed utterances that closely match what the avatar just spoke
+through `processTTSTF()`, so its own voice is not fed back into the LLM. Speech sent
+with `processSTF()` is not compared; on that path rely on the browser's echo
+cancellation or headphones.
 
 See [STT interaction modes](https://github.com/perso-ai/perso-interactive-sdk-web/blob/master/core/api-docs.md#stt-interaction-modes) for the full reference.
 
@@ -409,7 +397,7 @@ are `stream_max_duration` (600 s, or 3600 s with `end_of_turn_detection`) and
 
 #### Direct Speech — processTTSTF
 
-Avatar speaks text directly without LLM. Useful for scripted greetings, announcements, or guided messages. The text is handed to the server over the WebRTC control channel; TTS synthesis and lip-sync run in the server pipeline.
+Avatar speaks text directly without LLM. Useful for scripted greetings, announcements, or guided messages. The text is handed to the server over the WebRTC control channel; TTS synthesis and lip-sync run in the server pipeline. The line is added to the chat log but is not part of what `processLLM()` sees; put anything the LLM must know in the prompt.
 
 ```typescript
 session.processTTSTF("Welcome! How can I help you today?");
@@ -421,14 +409,14 @@ session.processTTSTF("Welcome! How can I help you today?");
 
 ```typescript
 // A finished clip — any container the browser can decode
-await session.processSTF(audioBlob, undefined, "Hello");
+await session.processSTF(audioBlob, "Hello");
 
 // Audio still being produced — a streaming TTS, a microphone, a synthesizer.
 // Chunks must already be mono 24 kHz (Float32 in [-1, 1] or s16le bytes).
 async function* chunks(): AsyncGenerator<Float32Array> {
   for await (const chunk of vendorTts.stream(text)) yield chunk;  // turn opens here
 }                                                                 // source ends -> turn ends
-await session.processSTF(chunks(), undefined, text);
+await session.processSTF(chunks(), text);
 
 // Stop mid-speech (also stops consuming a live source)
 await session.clearBuffer();
@@ -438,7 +426,7 @@ Resolving means the audio was **transmitted**, not played — playback is report
 
 A server that rejects the turn (`error` frame) never sends that `stf` response. The SDK gives the turn's `ANALYZING` state back, cancels the stream, and reports an `STFError` with `code: 'server_rejected'` through `setErrorHandler` — one per rejected turn. A server without streaming STF rejects `stf-streaming-start` with `unknown_command`, so **watch for this error if the avatar stays silent**.
 
-Because the audio comes from your side, this path works on a session created **without a TTS** — leave `tts_type` out of `createSessionId`. Only the server-synthesized path (`processTTSTF` / `processChat`) requires one.
+Because the audio comes from your side, this path works on a session created **without a TTS** — leave `tts_type` out of `createSessionId`. Only the server-synthesized path (`processTTSTF`) requires one.
 
 An always-on microphone needs one extra decision: because the frames carry no timestamps, a mute has to end the turn (or be filled with silence), otherwise the server concatenates across the gap and the avatar falls behind. See [How audio reaches the avatar (STF)](https://github.com/perso-ai/perso-interactive-sdk-web/blob/master/core/api-docs.md#how-audio-reaches-the-avatar-stf) for the full guidance.
 
@@ -446,18 +434,6 @@ An always-on microphone needs one extra decision: because the frames carry no ti
 // Stop session
 session.stopSession();
 ```
-
-#### Legacy — processChat
-
-> **Deprecated.** `processChat()` predates the step-controlled pipeline and is marked `@deprecated`. It still works, but new integrations should use [Chat (Recommended)](#chat-recommended--processllm--processtts--processstf) instead.
-
-All-in-one call that runs LLM → TTS → lip-sync internally, with synthesis and lip-sync handled server-side. Nothing is exposed between the steps, so you cannot read the LLM response before it is spoken, substitute your own audio, or start playback on the first TTS chunk.
-
-```typescript
-session.processChat("Hello!");
-```
-
-`processCustomChat()` belongs to the same family and is **deprecated**: use `processTTSTF()` and manage history yourself with `getMessageHistory()`.
 
 ### Client Tool Calling
 
@@ -491,12 +467,39 @@ const session = await createSession({
 });
 ```
 
+### Using an interactive agent
+
+An interactive agent from the Perso AI backoffice bundles its own prompts, models, and tools, and runs every LLM turn of the session. When you create the session ID on your server, pass the agent's ID in place of `llm_type` and `prompt`:
+
+```javascript
+const { createSessionId, getInteractiveAgentConfigs } = require("perso-interactive-sdk-web/server");
+
+const [agent] = await getInteractiveAgentConfigs({ apiKey: API_KEY });
+
+const sessionId = await createSessionId({
+  apiKey: API_KEY,
+  params: {
+    using_stf_webrtc: true,
+    model_style: "<model_style_name>",
+    tts_type: "<tts_name>",
+    stt_type: "<stt_name>",
+    interactive_agent_config: agent.interactiveagentconfig_id,
+  },
+});
+```
+
+- `llm_type`, `prompt`, `document`, and `mcp_servers` cannot be combined with an agent. TypeScript reports it at compile time; JavaScript gets a `TypeError` before any request.
+- Pass every tool the agent defines in `clientTools`, with the same name and parameter shape (including `additionalProperties: false` when the agent declares it). A mismatch fails the turn with an `LLMError` whose `underlyingError.detail` lists each tool and the schema the agent expects. The agent decides per call whether a tool call ends the turn, overriding `ChatTool.executeOnly`.
+- Use `processLLM()` for text turns.
+
+See [Interactive agent](https://github.com/perso-ai/perso-interactive-sdk-web/blob/master/core/api-docs.md#interactive-agent) for the full rules.
+
 ### Browser (IIFE)
 
-For direct browser usage via `<script>` tag without a bundler. The SDK exposes a global `PersoInteractive` namespace:
+For direct browser usage via `<script>` tag without a bundler. The SDK exposes a global `PersoInteractive` namespace. Pin the major version in the URL (`@2`, not `@latest`) so a later major release cannot change the API under your page:
 
 ```html
-<script src="https://cdn.jsdelivr.net/npm/perso-interactive-sdk-web@latest/dist/client/index.iife.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/perso-interactive-sdk-web@2/dist/client/index.iife.js"></script>
 <script>
   async function start() {
     // Obtain sessionId from your server (see Express.js example above)
@@ -504,7 +507,6 @@ For direct browser usage via `<script>` tag without a bundler. The SDK exposes a
       .then((res) => res.json())
       .then((data) => data.sessionId);
 
-    // apiServer defaults to https://platform.perso.ai
     const session = await PersoInteractive.createSession({
       sessionId,
       width: 1920,
@@ -530,35 +532,29 @@ For direct browser usage via `<script>` tag without a bundler. The SDK exposes a
 
 ## API Reference
 
-> Every function below has two call styles: the **object form** shown in the
-> table (recommended for new code; `apiServer` is optional and defaults to
-> `https://platform.perso.ai`) and the equivalent **positional form**
-> (`fn(apiServer, apiKey, …)`) which remains fully supported.
-
 ### Server Exports
 
 | Export                                                                          | Description                                          |
 | ------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| `createSessionId({ apiKey, sessionTemplateId, apiServer? })`                    | Create a session ID from a SessionTemplate           |
-| `createSessionId({ apiKey, params, apiServer? })`                               | Create a new session ID                              |
-| `getIntroMessage({ apiKey, promptId, apiServer? })`                             | Get intro message for a prompt                       |
-| `getLLMs({ apiKey, apiServer? })`                                               | Get available LLM providers                          |
-| `getTTSs({ apiKey, apiServer? })`                                               | Get available TTS providers                          |
-| `getSTTs({ apiKey, apiServer? })`                                               | Get available STT providers                          |
-| `getModelStyles({ apiKey, apiServer? })`                                        | Get available avatar styles                          |
-| `getBackgroundImages({ apiKey, apiServer? })`                                   | Get available backgrounds                            |
-| `getPrompts({ apiKey, apiServer? })`                                            | Get available prompts                                |
-| `getDocuments({ apiKey, apiServer? })`                                          | Get available documents                              |
-| `getMcpServers({ apiKey, apiServer? })`                                         | Get available MCP servers                            |
-| `getTextNormalizations({ apiKey, apiServer? })`                                 | Get available text normalization configs             |
-| `getTextNormalization({ apiKey, configId, apiServer? })`                        | Download text normalization ruleset (pre-signed URL) |
-| `getAllSettings({ apiKey, apiServer? })`                                        | Get all settings at once                             |
-| `getSessionTemplates({ apiKey, apiServer? })`                                   | Get available session templates                      |
-| `getSessionTemplate({ apiKey, sessionTemplateId, apiServer? })`                 | Get a single session template by ID                  |
-| `getSessionInfo({ sessionId, apiServer? })`                                     | Get session metadata                                 |
-| `makeTTS({ sessionId, text, locale?, output_format?, apiServer? })`             | Generate TTS audio from text (standalone). Returns `TTSResponse` (`{ audio, locale?, normalized_text? }`) |
-| `DEFAULT_API_SERVER`                                                            | The default API server URL (`https://platform.perso.ai`) |
-| `PersoUtilServer`                                                               | Low-level API utilities                              |
+| `createSessionId({ apiKey, sessionTemplateId })`                                | Create a session ID from a SessionTemplate           |
+| `createSessionId({ apiKey, params })`                                           | Create a new session ID                              |
+| `getIntroMessage({ apiKey, promptId })`                                         | Get intro message for a prompt                       |
+| `getLLMs({ apiKey })`                                                           | Get available LLM providers                          |
+| `getTTSs({ apiKey })`                                                           | Get available TTS providers                          |
+| `getSTTs({ apiKey })`                                                           | Get available STT providers                          |
+| `getModelStyles({ apiKey })`                                                    | Get available avatar styles                          |
+| `getBackgroundImages({ apiKey })`                                               | Get available backgrounds                            |
+| `getPrompts({ apiKey })`                                                        | Get available prompts                                |
+| `getDocuments({ apiKey })`                                                      | Get available documents                              |
+| `getMcpServers({ apiKey })`                                                     | Get available MCP servers                            |
+| `getInteractiveAgentConfigs({ apiKey })`                                        | Get available interactive agents                     |
+| `getTextNormalizations({ apiKey })`                                             | Get available text normalization configs             |
+| `getTextNormalization({ apiKey, configId })`                                    | Download text normalization ruleset (pre-signed URL) |
+| `getAllSettings({ apiKey })`                                                    | Get all settings at once                             |
+| `getSessionTemplates({ apiKey })`                                               | Get available session templates                      |
+| `getSessionTemplate({ apiKey, sessionTemplateId })`                             | Get a single session template by ID                  |
+| `getSessionInfo({ sessionId })`                                                 | Get session metadata                                 |
+| `PersoUtilServer`                                                               | Internal; use the top-level functions instead        |
 | `ApiError`                                                                      | Error class for API errors                           |
 | `SessionCreationError`                                                          | Error class for session creation failures (extends `ApiError`) |
 | `DoesNotExistError`                                                             | Session creation referenced a non-existent resource (extends `SessionCreationError`) |
@@ -567,9 +563,9 @@ For direct browser usage via `<script>` tag without a bundler. The SDK exposes a
 Type-only exports, for naming what the getters above return: `STTType`,
 `STTMode`, `LLMType`, `TTSType`, `ModelStyle`, `ModelStyleConfig`,
 `ModelFile`, `BackgroundImage`, `Prompt`, `Document`, `MCPServer`,
-`SessionCapability`, `TextNormalizationConfig`, `TextNormalizationDownload`,
+`InteractiveAgentConfig`, `SessionCapability`, `TextNormalizationConfig`, `TextNormalizationDownload`,
 `SessionTemplate`, `SessionInfo`, `SessionStatus`, `STTResponse`,
-`TTSOutputFormat`, `TTSResponse`.
+`TTSOutputFormat`.
 
 Choosing a streaming `stt_type` is a server-side decision, since `getSTTs`
 takes the API key — which is why these live on the server entry too, not only in
@@ -579,37 +575,36 @@ the client bundle.
 
 | Export                                                                             | Description                                                |
 | ---------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `createSession({ sessionId, width, height, clientTools, apiServer? })`             | Create a session                                           |
+| `createSession({ sessionId, width, height, clientTools })`                         | Create a session                                           |
 | `Session`                                                                          | Session class                                              |
 | `ChatTool`                                                                         | Client tool class                                          |
 | `ChatState`                                                                        | Enum for chat states (RECORDING, LLM, ANALYZING, SPEAKING, TTS) |
-| `getLLMs({ apiKey, apiServer? })`                                                  | Get available LLM providers                                |
-| `getTTSs({ apiKey, apiServer? })`                                                  | Get available TTS providers                                |
-| `getSTTs({ apiKey, apiServer? })`                                                  | Get available STT providers                                |
-| `getModelStyles({ apiKey, apiServer? })`                                           | Get available avatar styles                                |
-| `getBackgroundImages({ apiKey, apiServer? })`                                      | Get available backgrounds                                  |
-| `getPrompts({ apiKey, apiServer? })`                                               | Get available prompts                                      |
-| `getDocuments({ apiKey, apiServer? })`                                             | Get available documents                                    |
-| `getMcpServers({ apiKey, apiServer? })`                                            | Get available MCP servers                                  |
-| `getTextNormalizations({ apiKey, apiServer? })`                                    | Get available text normalization configs                   |
-| `getTextNormalization({ apiKey, configId, apiServer? })`                           | Download text normalization ruleset (pre-signed URL)       |
-| `getAllSettings({ apiKey, apiServer? })`                                           | Get all settings at once                                   |
-| `getSessionInfo({ sessionId, apiServer? })`                                        | Get session metadata                                       |
-| `makeTTS({ sessionId, text, locale?, output_format?, apiServer? })`                | Generate TTS audio from text (standalone). Returns `TTSResponse` (`{ audio, locale?, normalized_text? }`) |
-| `createSessionId({ apiKey, sessionTemplateId, apiServer? })`                       | Create session ID from a SessionTemplate (exposes API key) |
-| `createSessionId({ apiKey, params, apiServer? })`                                  | Create session ID (exposes API key in browser)             |
-| `getSessionTemplates({ apiKey, apiServer? })`                                      | Get available session templates                            |
-| `getSessionTemplate({ apiKey, sessionTemplateId, apiServer? })`                     | Get a single session template by ID (exposes API key)      |
-| `DEFAULT_API_SERVER`                                                               | The default API server URL (`https://platform.perso.ai`)   |
+| `getLLMs({ apiKey })`                                                              | Get available LLM providers                                |
+| `getTTSs({ apiKey })`                                                              | Get available TTS providers                                |
+| `getSTTs({ apiKey })`                                                              | Get available STT providers                                |
+| `getModelStyles({ apiKey })`                                                       | Get available avatar styles                                |
+| `getBackgroundImages({ apiKey })`                                                  | Get available backgrounds                                  |
+| `getPrompts({ apiKey })`                                                           | Get available prompts                                      |
+| `getDocuments({ apiKey })`                                                         | Get available documents                                    |
+| `getMcpServers({ apiKey })`                                                        | Get available MCP servers                                  |
+| `getInteractiveAgentConfigs({ apiKey })`                                           | Get available interactive agents                           |
+| `getTextNormalizations({ apiKey })`                                                | Get available text normalization configs                   |
+| `getTextNormalization({ apiKey, configId })`                                       | Download text normalization ruleset (pre-signed URL)       |
+| `getAllSettings({ apiKey })`                                                       | Get all settings at once                                   |
+| `getSessionInfo({ sessionId })`                                                    | Get session metadata                                       |
+| `createSessionId({ apiKey, sessionTemplateId })`                                   | Create session ID from a SessionTemplate (exposes API key) |
+| `createSessionId({ apiKey, params })`                                              | Create session ID (exposes API key in browser)             |
+| `getSessionTemplates({ apiKey })`                                                  | Get available session templates                            |
+| `getSessionTemplate({ apiKey, sessionTemplateId })`                                | Get a single session template by ID (exposes API key)      |
 | `ApiError`                                                                         | Error class for API errors                                 |
-| `LLMError`                                                                         | LLM failure over REST or the streaming transport, including a connection that would not open. `.code` carries the protocol/API code — match against `LLM_ERROR_CODE`; `undefined` for a streaming-response parse failure; transport-origin failures have `underlyingError.errorCode === 0` |
+| `LLMError`                                                                         | LLM turn failure, including a connection that would not open. Yielded as an `error` chunk from `processLLM()`, not sent to `setErrorHandler`. `.code` carries the protocol/API code — match against `LLM_ERROR_CODE`; `undefined` for a streaming-response parse failure; transport-origin failures have `underlyingError.errorCode === 0` |
 | `LLMStreamingResponseError`                                                        | Error class for streaming errors                           |
 | `LLM_ERROR_CODE`                                                                   | Known `LLMError.code` values (open set)                    |
 | `STFError`                                                                         | Error class for streaming STF failures (carries `reason`, `code`) |
 | `STTError`                                                                         | STT failure over REST or the streaming transport, including a connection that would not open. `.code` carries the protocol/API code — match against `STT_ERROR_CODE`; transport-origin failures have `underlyingError.errorCode === 0` |
 | `STT_ERROR_CODE`                                                                   | Known `STTError.code` values (open set)                    |
-| `TTSError`                                                                         | TTS failure over REST or the streaming transport, including a connection that would not open. `.code` carries the protocol/API code — match against `TTS_ERROR_CODE`; `undefined` for a decode failure; transport-origin failures have `underlyingError.errorCode === 0` |
-| `TTSDecodeError`                                                                   | Error class for TTS decode errors                          |
+| `TTSError`                                                                         | TTS failure, including a connection that would not open. `.code` carries the protocol/API code — match against `TTS_ERROR_CODE`; `underlyingError.errorCode` is `0` for every TTS failure |
+| `TTSDecodeError`                                                                   | Error class for TTS decode errors (no longer produced by TTS calls) |
 | `TTSNotStreamableError`                                                            | `processStreamingTTS()` was called on a session whose TTS type does not report `streamable: true` |
 | `TTS_ERROR_CODE`                                                                   | Known `TTSError.code` values (open set)                    |
 | `SessionCreationError`                                                             | Error class for session creation failures (extends `ApiError`) |
@@ -631,27 +626,23 @@ Type-only exports: `Chat`, `LLMStreamChunk`, `ProcessLLMOptions`,
 `StfAudioSource`, `StfPcmChunk`,
 `StreamingTTSStream`, `StreamingTTSOutputFormat`,
 `STTType`, `STTMode`, `STTResponse`, `LLMType`, `TTSType`, `TTSOutputFormat`,
-`TTSResponse`, `ModelStyle`,
+`ModelStyle`,
 `ModelStyleConfig`, `ModelFile`, `BackgroundImage`, `Prompt`, `Document`,
-`MCPServer`, `SessionCapability`, `TextNormalizationConfig`,
+`MCPServer`, `InteractiveAgentConfig`, `SessionCapability`, `TextNormalizationConfig`,
 `TextNormalizationDownload`, `SessionTemplate`, `SessionInfo`, `SessionStatus`,
 `LlmProcessorCallbacks`, `LlmProcessorConfig`, `WavRecorderOptions`, and the
 `*Options` argument types.
-
-`AIHumanModelFile` is still exported from the client entry as a deprecated alias
-of `ModelFile`. Prefer `ModelFile` in new code.
 
 ### Session Methods
 
 | Method                              | Description                                    |
 | ----------------------------------- | ---------------------------------------------- |
 | `setSrc(videoElement)`              | Bind session to video element                  |
-| `processChat(message)`              | ~~Send a message to the LLM and let the server speak the reply~~ (Deprecated) — use `processLLM` → `processTTS` → `processSTF` |
 | `processLLM(options)`               | Stream LLM responses with full control         |
 | `processTTSTF(message)`             | Speak a message without LLM. The text goes to the server; TTS and lip-sync are server-side |
-| `processTTS(message, options?)`     | Generate TTS audio (`Promise<Blob \| undefined>`; `undefined` if the message is empty or the request failed — see `setErrorHandler`). Options: `resample`, `locale`, `output_format` (a `TTSOutputFormat`). On a streamable voice with `pcm`/`pcm_24000` or no `output_format`, synthesis runs over the session's streaming transport and is reassembled into a 24 kHz `audio/wav` Blob. Non-streamable voices, mp3/wav formats and `pcm_44100` use `POST /tts/`; there `pcm_44100` arrives headerless and does not decode, so ask for `wav*`/`mp3*` |
+| `processTTS(message, options?)`     | Generate TTS audio (`Promise<Blob \| undefined>`; `undefined` if the message is empty, the request failed — see `setErrorHandler` — the turn was interrupted by `clearBuffer()`/`stopSession()`, or the session is closed). Options: `resample`, `locale`, `output_format` (a `TTSOutputFormat`). A streamable voice returns an `audio/wav` Blob (24 kHz, or 16 kHz with `resample: true`) for `pcm`/`pcm_24000` or no `output_format`; any other format on it fails with a `TTSError`. Any other voice returns the requested format (MP3 by default); `pcm*` arrives headerless there, so ask for `wav*`/`mp3*` |
 | `processStreamingTTS(message, options?)` | Stream TTS audio as PCM chunks, playable from the first chunk. Options: `locale`, `output_format`. Rejects with `TTSNotStreamableError` unless the session's TTS type reports `streamable: true` |
-| `processSTF(audio, format?, message?)` | Lip-sync audio. A `Blob` clip is decoded locally and streamed; a live source (`ReadableStream`/`AsyncIterable` of mono 24 kHz PCM chunks) streams as it produces and the turn closes when the source ends. `format` is a legacy hint and ignored |
+| `processSTF(audio, message?)` | Lip-sync audio. A `Blob` clip is decoded locally and streamed; a live source (`ReadableStream`/`AsyncIterable` of mono 24 kHz PCM chunks) streams as it produces and the turn closes when the source ends. |
 | `startProcessSTT(timeoutOrOptions?)` | Start recording voice for STT on a `NON_STREAMING` session. Object form: `{ timeout?, language? }`. Rejects with `STTError` `code: 'mode_unsupported'` on a `STREAMING` session |
 | `stopProcessSTT(language?)`         | Stop recording and get text. `language` overrides the default set in `startProcessSTT()` |
 | `startRealtimeSTT(options?)`        | Start one realtime STT cycle on a `STREAMING` session; returns a `for await` stream of `started` / `partial` / `utterance` / `finished`, ended by `stop()`. On a `NON_STREAMING` session the loop throws `STTError` `code: 'mode_unsupported'` |
@@ -660,7 +651,6 @@ of `ModelFile`. Prefer `ModelFile` in new code.
 | `transcribeAudioDetailed(audio, language?)` | Transcribe audio Blob/File and return `STTResponse` (currently `{ text }`). Rejects on a `STREAMING` session like `transcribeAudio` |
 | `getMessageHistory()`               | Get LLM conversation history                   |
 | `getRemoteStream()`                 | Get AI avatar's media stream                    |
-| `getLocalStream()`                  | ~~Get user's audio stream~~ (Deprecated)       |
 | `getSessionId()`                    | Get session ID                                 |
 | `clearBuffer()`                     | Stop AI avatar speaking                         |
 | `changeSize(width, height)`         | Resize the avatar canvas                       |
@@ -668,9 +658,8 @@ of `ModelFile`. Prefer `ModelFile` in new code.
 | `stopSession()`                     | Close the session                              |
 | `subscribeChatStates(callback)`     | Subscribe to state changes                     |
 | `subscribeChatLog(callback)`        | Subscribe to chat log updates                  |
-| `setSttResultCallback(callback)`    | ~~Receive STT results — `(text)`~~ (Deprecated) — serves only the legacy DataChannel voice-chat path (`startVoiceChat`). Take transcripts from `stopProcessSTT()` or `startRealtimeSTT()` instead |
 | `setErrorHandler(callback)`         | Subscribe to errors                            |
-| `onClose(callback)`                 | Subscribe to session close                     |
+| `onClose(callback)`                 | Subscribe to session close. Called once on a WebRTC session (`using_stf_webrtc`): `true` for `stopSession()`, `false` if the server, the network or a connection timeout closed it first. Subscribe before it closes. Never called without WebRTC; `setErrorHandler()` gets the heartbeat failure instead |
 
 ### Session Properties
 

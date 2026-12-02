@@ -1,6 +1,6 @@
 import { PersoUtil, type TextNormalizationDownload } from './perso_util';
 import { resolveApiServer } from './api-server';
-import type { SessionTemplate, TTSOutputFormat, TTSResponse } from './types';
+import type { InteractiveAgentConfig, SessionTemplate } from './types';
 
 export type ApiKeyOptions = { apiKey: string; apiServer?: string };
 
@@ -219,6 +219,24 @@ export async function getMcpServers(
 		return await PersoUtil.getMcpServers(resolveApiServer(arg1.apiServer), arg1.apiKey);
 	}
 	return await PersoUtil.getMcpServers(resolveApiServer(arg1), arg2 as string);
+}
+
+/**
+ * Retrieves the interactive agents available to the organization.
+ *
+ * Pass an entry's `interactiveagentconfig_id` as `interactive_agent_config`
+ * when creating a session to have that agent run the session's LLM turns.
+ *
+ * @param options.apiKey API key used for authentication.
+ * @param options.apiServer Perso API server URL. Defaults to `https://platform.perso.ai`.
+ */
+export async function getInteractiveAgentConfigs(
+	options: ApiKeyOptions
+): Promise<InteractiveAgentConfig[]> {
+	return await PersoUtil.getInteractiveAgentConfigs(
+		resolveApiServer(options.apiServer),
+		options.apiKey
+	);
 }
 
 /**
@@ -443,42 +461,6 @@ export async function getAllSettings(
 		mcpServers,
 		textNormalizations
 	};
-}
-
-type MakeTTSParams = {
-	sessionId: string;
-	text: string;
-	locale?: string;
-	output_format?: TTSOutputFormat;
-};
-
-export type MakeTTSOptions = MakeTTSParams & { apiServer?: string };
-
-/**
- * Sends text to the TTS API and returns the synthesized audio together with the
- * locale it resolved to and the text as normalization rewrote it.
- *
- * @param options.sessionId Identifier of the active session.
- * @param options.text Text to synthesize.
- * @param options.locale Optional locale override for the TTS voice.
- * @param options.output_format Optional output audio format.
- * @param options.apiServer Perso API server URL. Defaults to `https://platform.perso.ai`.
- */
-export async function makeTTS(options: MakeTTSOptions): Promise<TTSResponse>;
-/**
- * @param apiServer Perso API server URL.
- * @param params TTS request parameters (`sessionId`, `text`, optional `locale`, `output_format`).
- */
-export async function makeTTS(apiServer: string, params: MakeTTSParams): Promise<TTSResponse>;
-export async function makeTTS(
-	arg1: string | MakeTTSOptions,
-	arg2?: MakeTTSParams
-): Promise<TTSResponse> {
-	if (typeof arg1 === 'object') {
-		const { apiServer, ...params } = arg1;
-		return await PersoUtil.makeTTS(resolveApiServer(apiServer), params);
-	}
-	return await PersoUtil.makeTTS(resolveApiServer(arg1), arg2 as MakeTTSParams);
 }
 
 /**

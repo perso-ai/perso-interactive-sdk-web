@@ -1,88 +1,9 @@
-# Perso Interactive SDK details (js)
+# Perso Interactive SDK details
 
-The Perso Interactive SDK talks to the Perso production API server
-(`https://platform.perso.ai`) by default. All SDK calls take an options object —
-you only need to provide your API key and the call-specific arguments.
+The Perso Interactive SDK connects to the Perso service for you. All SDK calls take an
+options object — you only need to provide your API key and the call-specific arguments.
 
-To target another environment, every options object — `createSessionId`, `createSession`
-(object form), the catalog getters that take `{ apiKey }` (`getLLMs`, `getTTSs`, ...,
-`getAllSettings`), `makeTTS`, `getSessionInfo`, `getIntroMessage`, `getSessionTemplate`,
-`getTextNormalization` — accepts an optional `apiServer: string`. Omit it for production;
-the default is exported as `DEFAULT_API_SERVER` from both `perso-interactive-sdk-web/client`
-and `perso-interactive-sdk-web/server`. Trailing slashes are trimmed.
-
-```typescript
-import { DEFAULT_API_SERVER, getAllSettings } from "perso-interactive-sdk-web/server";
-
-DEFAULT_API_SERVER; // "https://platform.perso.ai"
-const stageSettings = await getAllSettings({ apiKey, apiServer: "https://stage-platform.perso.ai" });
-```
-
-## Migrating from 1.7.x
-
-Streaming STT moved to a dedicated `startRealtimeSTT()` API and the `realtime_stt.*`
-server namespace (server 2026.09.06+). The subscribe API is gone.
-
-| What you used | What to do |
-|---------------|------------|
-| `startProcessSTT()` / `stopProcessSTT()` on a `STREAMING` session | Use `startRealtimeSTT()`; `startProcessSTT()` now rejects a `STREAMING` session with `STTError` `code: 'mode_unsupported'` before the mic opens |
-| `subscribeSttPartials(cb)` / `subscribeSttUtterances(cb)` | Removed. Read `partial` / `utterance` events from the `startRealtimeSTT()` loop — no pre-registration needed |
-| `setSttResultCallback((text, meta) => ...)` | `meta` (`SttResultMeta`) removed. The callback is now `(text: string) => void` and serves only the legacy `startVoiceChat()` DataChannel path — transcripts come from `stopProcessSTT()` or the `startRealtimeSTT()` loop |
-| `SttUtterance.locale` | Renamed to `SttUtterance.language` (e.g. `'ko'`; `''` when unknown). TTS `locale` (e.g. `'ko-KR'`) is unchanged |
-| `stopProcessSTT(language)` on a `STREAMING` session | No streaming path any more. `startProcessSTT({ language })` is now the `language` default for `stopProcessSTT()` |
-| `startProcessSTT({ timeout })` on a `STREAMING` session | Streaming sessions have no timeout option. Call `stt.stop()` for an app-level limit (e.g. `AbortSignal.timeout`); the server enforces `stream_max_duration` (600 s / 3600 s with EOT) and `stream_idle_timeout` (30 s) |
-| `clearBuffer()` to cancel an in-flight streaming STT stream | `clearBuffer()` no longer cancels a `startRealtimeSTT()` cycle — the cycle keeps recording. End it with `stt.stop()` |
-| Streaming STT failures reaching `setErrorHandler` | Failures throw from the `startRealtimeSTT()` loop; `setErrorHandler` does not see them |
-| `STTError.code === 'realtime_stt_busy'` / `'bad_request'` / `'stt_api_error'` | New codes in 1.8.0 — add handling or fall through to your default `error.code` branch |
-
-**Server requirement:** streaming STT in 1.8.0 requires server 2026.09.06 or later
-(the `realtime_stt.*` frame namespace).
-
-**Before / after — streaming STT:**
-
-```typescript
-// 1.7.x
-session.subscribeSttPartials((p) => showInterim(p.text));
-session.subscribeSttUtterances((u) => reply(u.text)); // u.locale was the language
-await session.startProcessSTT({ language: 'ko' });
-// (when done)
-await session.stopProcessSTT();
-
-// 1.8.0
-const stt = session.startRealtimeSTT({ language: 'ko' });
-stopButton.onclick = () => stt.stop(); // only stop() (or break) ends the cycle
-try {
-  for await (const event of stt) {
-    if (event.type === 'partial') showInterim(event.text);
-    if (event.type === 'utterance') reply(event.text); // event.language, not .locale
-  }
-} catch (error) {
-  if (error instanceof STTError) console.error('STT failed:', error.code);
-  else console.error('Mic error:', error);
-}
-```
-
-## Migrating from 1.6.x
-
-Client-side audio now reaches the avatar one way — streamed.
-
-| What you used | What to do |
-|---------------|------------|
-| `processChat` / `processTTSTF` / `processCustomChat` | Behavior unchanged. `processChat` and `processCustomChat` are deprecated as of 1.7.0 — prefer `processLLM()` → `processTTS()` → `processSTF()`, or `processTTSTF()`. |
-| `processSTF` return value (`file_ref`) | Now returns `Promise<void>`. Drop any use of the return value. |
-| `processSTF` `format` argument | Still accepted but ignored — the container is detected from the audio bytes. |
-| `session.perso.stf()` / `.sendFile()` | Removed. Use `processSTF`. |
-| `processTTS()` `output_format` option type | Narrowed from `string` to the `TTSOutputFormat` union. Runtime behavior is unchanged, but a `string`-typed variable now needs narrowing (e.g. `as TTSOutputFormat`). |
-| `processTTS()` on a streamable voice | Now returns a 24 kHz mono `audio/wav` Blob for `pcm`/`pcm_24000` (or no `output_format`). `resample: true`, mp3/wav, and non-streamable voices are unchanged. |
-| Input size limits | STT audio > 5 MiB, TTS text > 4,000 characters, or LLM `messages`/`tools` > 512 / 64 KiB now fail locally as the matching error. |
-
-```typescript
-// before
-const fileRef = await session.processSTF(blob, 'wav', text);
-
-// after — just drop the return value
-await session.processSTF(blob, undefined, text);
-```
+> Upgrading from an earlier version? See [Migration guides](#migration-guides) at the end of this page.
 
 ## PersoInteractive
 
@@ -93,7 +14,7 @@ await session.processSTF(blob, undefined, text);
 Two call shapes are supported via a discriminated options object:
 
 - **Form A** — pass `params` with explicit runtime options.
-- **Form B** — pass `sessionTemplateId` to create a session from a SessionTemplate. The SDK resolves the template and maps its fields to the request body.
+- **Form B** — pass `sessionTemplateId` to create a session from a SessionTemplate. The SDK sends the ID and the server copies the whole template (capability, interactive agent, and every other field) into the session.
 
 ```typescript
 // Form A: Create from explicit params
@@ -106,6 +27,7 @@ function createSessionId(options: {
     document?: string;
     background_image?: string;
     mcp_servers?: Array<string>;
+    interactive_agent_config?: string; // excludes llm_type, prompt, document, mcp_servers
     padding_left?: number;
     padding_top?: number;
     padding_height?: number;
@@ -116,7 +38,6 @@ function createSessionId(options: {
     text_normalization_locale?: string | null;
     stt_text_normalization_config?: string;
     stt_text_normalization_locale?: string | null;
-    extra_data?: unknown;
   };
 }): Promise<string>;
 
@@ -131,7 +52,7 @@ function createSessionId(options: {
 |-------|----------|-------------|
 | `apiKey` | Yes | API Key |
 | `params` | Form A | Explicit runtime options (see the `params.*` table below). |
-| `sessionTemplateId` | Form B | SessionTemplate ID. The SDK resolves the template and maps its fields to the request body. |
+| `sessionTemplateId` | Form B | SessionTemplate ID. The server copies the template into the session. |
 | `params.using_stf_webrtc` | Yes | Whether to enable the STF WebRTC pipeline (set to `true` for the SDK demos). Selects the `STF_WEBRTC` capability. |
 | `params.model_style` | No | ModelStyle `name` — the avatar the STF capability renders. |
 | `params.prompt` | No | Prompt `prompt_id`, used by the LLM capability. |
@@ -145,10 +66,10 @@ function createSessionId(options: {
 | `params.stt_text_normalization_config` | No | TextNormalizationConfig `textnormalizationconfig_id` applied to STT output |
 | `params.stt_text_normalization_locale` | No | Locale for STT text normalization (e.g., `"ko"`, `"en"`, max 10 chars). Pass `null` to explicitly disable. |
 | `params.mcp_servers` | No | MCPServer `mcpserver_id` array |
+| `params.interactive_agent_config` | No | InteractiveAgentConfig `interactiveagentconfig_id` (`pliac-*`). The agent runs every LLM turn and enables the LLM capability. Cannot be combined with `llm_type`, `prompt`, `document`, or `mcp_servers`. See [Interactive agent](#interactive-agent). |
 | `params.padding_left` | No | AI avatar horizontal position (A number between -1.0 and 1.0, default 0.0) |
 | `params.padding_top` | No | AI avatar vertical position (A number between 0.0 and 1.0, default 0.0) |
 | `params.padding_height` | No | The scale of AI avatar height; the width of the AI avatar cannot exceed the width of the background (A number between 0.0 and 5.0, default 1.0) |
-| `params.extra_data` | No | Free-form JSON stored with the session for caller-defined metadata. Read it back from `SessionInfo.extra_data`. Must be JSON-serializable; pass `null` to store an explicit null. |
 
 ```typescript
 // Form A — from explicit params
@@ -175,6 +96,7 @@ const sessionId = await createSessionId({
 
 **Throws:**
 
+- `TypeError` before any request when `interactive_agent_config` is combined with `llm_type`, `prompt`, `document`, or `mcp_servers`. The message lists every conflicting field.
 - `SessionCreationError` (subclass of `ApiError`) when the API rejects the request. `code` `does_not_exist` and `not_in_organization` arrive as the `DoesNotExistError` / `NotInOrganizationError` subclasses.
 - A `400` with `code: 'invalid_platform_type'` and `attr: 'model_style'` when the selected ModelStyle cannot run on WebRTC. The server decides this for both forms; the SDK does not check `platform_type` itself.
 
@@ -185,7 +107,7 @@ A session enables one or more capabilities. Each option you pass selects one, an
 | Capability | Selected by | Configures |
 |------------|-------------|------------|
 | `STF_WEBRTC` | `using_stf_webrtc: true` | `model_style` (the avatar) |
-| `LLM` | `llm_type` | `prompt`, `document`, `mcp_servers` |
+| `LLM` | `llm_type`, or `interactive_agent_config` | `prompt`, `document`, `mcp_servers` (with `llm_type` only) |
 | `TTS` | `tts_type` | `text_normalization_config` |
 | `STT` | `stt_type` | `stt_text_normalization_config` |
 
@@ -194,6 +116,36 @@ Omitting an option leaves its capability out of the session, and the methods tha
 Blank strings are not a way to leave something out: every id field is `minLength: 1` on the wire, so the SDK drops a blank rather than sending it. Passing `''` and omitting the field are equivalent.
 
 The server also defines `STF_ONPREMISE` for on-device rendering. This SDK is WebRTC-only and never requests it.
+
+#### Interactive agent
+
+An interactive agent is a pre-built agent defined in the Perso AI backoffice. It bundles its own prompts, models, and tool catalog, and runs every LLM turn of the session on the interactive-agent server. To use one, pass its ID in place of `llm_type` and `prompt`:
+
+```typescript
+const [agent] = await getInteractiveAgentConfigs({ apiKey });
+
+const sessionId = await createSessionId({
+  apiKey,
+  params: {
+    using_stf_webrtc: true,
+    model_style: "<model_style_name>",
+    tts_type: "<tts_name>",
+    stt_type: "<stt_name>",
+    interactive_agent_config: agent.interactiveagentconfig_id,
+  },
+});
+```
+
+| Rule | Detail |
+|------|--------|
+| Fields that cannot be combined | `llm_type` and `prompt` are rejected by the server. `document` and `mcp_servers` are accepted by the server but have no effect on an agent turn, so the SDK rejects them too. TypeScript reports the combination at compile time; JavaScript callers get a `TypeError` before any request. Blank values (`''`, `[]`) count as unset |
+| Capability | The SDK adds `LLM` for you. A session without it would store the agent and then refuse every turn |
+| Conversation APIs | Use `processLLM()`, `processTTSTF()`, and `startRealtimeSTT()` as usual |
+| Client tools | Every tool the agent defines must be passed in `clientTools` with the same name and the same parameter shape: property names and types, `required`, `enum`, and `additionalProperties` (omitting it counts as `true`, so mirror an agent's `additionalProperties: false`). Descriptions and examples are not compared. Otherwise the server stops the turn with an `llm.error`, which `processLLM()` yields as an `LLMError` with `code: 'llm_stream_error'`. The reason, listing each missing or mismatched tool with the agent's expected schema, is in `error.underlyingError.detail`. Extra client tools are allowed |
+| `executeOnly` | The agent decides per call whether a tool call ends the turn and sends it as `execute_only` on each tool call. That value overrides `ChatTool.executeOnly` |
+| Intro message | Read `intro_message` from the agent entry. `getIntroMessage()` reads a prompt and does not apply |
+
+To check which agent a session runs, read `interactive_agent_config` from [`getSessionInfo()`](#get-session-info). `prompt` and `llm_type` are `null` on an agent session.
 
 #### Express.js Example
 
@@ -234,8 +186,6 @@ app.post("/api/session", async (req, res) => {
         // stt_text_normalization_config: "<textnormalizationconfig_id>", // optional
         // stt_text_normalization_locale: "ko", // optional
       },
-      // apiServer defaults to "https://platform.perso.ai".
-      // Pass it explicitly to point at another environment (e.g., stage).
     });
     res.json({ sessionId });
   } catch (error) {
@@ -312,7 +262,7 @@ function createSession(options: {
   sessionId: string;
   width: number;
   height: number;
-  clientTools: Array<ChatTool>;
+  clientTools?: Array<ChatTool>;
   videoCodec?: VideoCodec;
 }): Promise<Session>;
 ```
@@ -322,7 +272,7 @@ function createSession(options: {
 | `sessionId` | Yes | Session ID obtained from your server |
 | `width` | Yes | AI avatar video width |
 | `height` | Yes | AI avatar video height |
-| `clientTools` | Yes | Client tools to be registered with the LLM |
+| `clientTools` | No | Client tools to be registered with the LLM, as an array of `ChatTool`. Omit it for a session without client tools; a value that is not an array makes `createSession()` reject with a `TypeError` |
 | `videoCodec` | No | Pins the avatar video codec. Omit to let the server pick one during WebRTC negotiation (default). See [Video codec](#video-codec) below. |
 
 ```typescript
@@ -388,7 +338,8 @@ const llms = await getLLMs({ apiKey });
 ```JSON
 [
   {
-    "name": string
+    "name": string,
+    "service"?: string
   }
 ]
 ```
@@ -418,10 +369,15 @@ const ttsTypes = await getTTSs({ apiKey });
     "model"?: string | null,
     "voice"?: string | null,
     "voice_settings"?: unknown | null,
-    "style"?: string | null,
-    "voice_extra_data"?: unknown | null
+    "style"?: string | null
   }
 ]
+```
+
+`streamable: true` marks the voices that [`processStreamingTTS()`](#stream-tts-audio-from-text) accepts. A session that will stream must be created with one of them as `tts_type` (pass the entry's `name`) or from a session template whose `tts_type.streamable` is `true`:
+
+```typescript
+const streamableVoices = ttsTypes.filter((tts) => tts.streamable === true);
 ```
 
 ### Get STT list
@@ -446,7 +402,7 @@ const sttTypes = await getSTTs({ apiKey });
     "name": string,
     "service": string,
     "options"?: unknown | null,
-    "mode"?: "NON_STREAMING" | "STREAMING",   // absent on older servers: treat as NON_STREAMING
+    "mode"?: "NON_STREAMING" | "STREAMING",
     "end_of_turn_detection"?: boolean
   }
 ]
@@ -455,10 +411,6 @@ const sttTypes = await getSTTs({ apiKey });
 `mode` identifies which transport the type requires; `end_of_turn_detection`
 marks the streaming sub-mode in which the provider detects utterance
 boundaries. See [STT interaction modes](#stt-interaction-modes).
-
-> **Server requirement:** this reads `/api/v1/settings/stt_type/v2/`. Against a
-> server that predates it the call fails; older servers expose only
-> non-streaming types at the v1 path.
 
 ### Get ModelStyle list
 
@@ -481,10 +433,18 @@ const modelStyles = await getModelStyles({ apiKey });
   {
     "name": string,
     "model": string,
-    "style": string
+    "model_file"?: string | null,
+    "model_files": [{ "name": string, "file"?: string | null }],
+    "style": string,
+    "file"?: string | null,
+    "files": [{ "name": string, "file"?: string | null }],
+    "platform_type"?: string,
+    "configs": [{ "modelstyleconfig_id": string, "key": string, "value": string }]
   }
 ]
 ```
+
+`model_file`, `file` and the `file` entries in `model_files` / `files` are storage paths, not downloadable URLs.
 
 ### Get prompt list
 
@@ -506,11 +466,11 @@ const prompts = await getPrompts({ apiKey });
 [
   {
     "name": string,
-    "description": string,
+    "description"?: string,
     "prompt_id": string,
     "system_prompt": string,
-    "require_document": boolean,
-    "intro_message": string
+    "require_document"?: boolean,
+    "intro_message"?: string
   }
 ]
 ```
@@ -536,9 +496,12 @@ const documents = await getDocuments({ apiKey });
   {
     "document_id": string,
     "title": string,
-    "description": string,
-    "search_count": number,
+    "file": string,
+    "description"?: string,
+    "search_count"?: number,
+    "ef_search"?: number | null,
     "processed": boolean,
+    "processed_v2": boolean,
     "created_at": string, // ex) "2024-05-02T09:05:55.395Z",
     "updated_at": string // ex) "2024-05-02T09:05:55.395Z"
   }
@@ -594,10 +557,40 @@ const mcpServers = await getMcpServers({ apiKey });
     "mcpserver_id": string,
     "name": string,
     "url": string,
-    "description": string
+    "description"?: string
   }
 ]
 ```
+
+### Get interactive agent list
+
+```typescript
+function getInteractiveAgentConfigs(options: { apiKey: string }): Promise<InteractiveAgentConfig[]>;
+```
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `apiKey` | Yes | API Key |
+
+```typescript
+const agents = await getInteractiveAgentConfigs({ apiKey });
+```
+
+**Returns:** Array of InteractiveAgentConfig objects. The agent's prompts, tools, and models are managed on the server and not exposed.
+
+```JSON
+[
+  {
+    "interactiveagentconfig_id": string, // pliac-*
+    "name": string,
+    "description": string,
+    "intro_message": string,             // "" when unset
+    "organization": string | null        // null for a global agent
+  }
+]
+```
+
+Pass `interactiveagentconfig_id` as `params.interactive_agent_config` to `createSessionId`. See [Interactive agent](#interactive-agent).
 
 ### Get Text Normalization Config list
 
@@ -620,6 +613,11 @@ const textNormalizations = await getTextNormalizations({ apiKey });
   {
     "textnormalizationconfig_id": string,
     "name": string,
+    "hook_enabled"?: boolean,
+    "pre_hook_url": string | null,
+    "pre_hook_args"?: unknown | null,
+    "post_hook_url": string | null,
+    "post_hook_args"?: unknown | null,
     "created_at": string
   }
 ]
@@ -677,8 +675,10 @@ function getAllSettings(options: { apiKey: string }): Promise<AllSettings>;
 const settings = await getAllSettings({ apiKey });
 ```
 
-**Returns:** every catalog in one object. Each field carries the same type as the
-matching individual getter.
+**Returns:** every catalog in one object except the interactive agents, which come from
+[`getInteractiveAgentConfigs()`](#get-interactive-agent-list). Each field carries the same
+type as the matching individual getter. Any getter failure rejects the whole call, except
+`textNormalizations`: a failed `getTextNormalizations` lookup yields `[]` instead.
 
 ```typescript
 type AllSettings = {
@@ -783,23 +783,34 @@ const templates = await getSessionTemplates({ apiKey });
       "model"?: string | null,
       "voice"?: string | null,
       "voice_settings"?: unknown | null,
-      "style"?: string | null,
-      "voice_extra_data"?: unknown | null
+      "style"?: string | null
     } | null,
     "stt_type": {
       "name": string,
       "service": string,
-      "options"?: unknown | null
+      "options"?: unknown | null,
+      "mode"?: "NON_STREAMING" | "STREAMING",
+      "end_of_turn_detection"?: boolean
     } | null,
     "text_normalization_config"?: {
       "textnormalizationconfig_id": string,
       "name": string,
+      "hook_enabled"?: boolean,
+      "pre_hook_url": string | null,
+      "pre_hook_args"?: unknown | null,
+      "post_hook_url": string | null,
+      "post_hook_args"?: unknown | null,
       "created_at": string
     } | null,
     "text_normalization_locale"?: string | null,
     "stt_text_normalization_config"?: {
       "textnormalizationconfig_id": string,
       "name": string,
+      "hook_enabled"?: boolean,
+      "pre_hook_url": string | null,
+      "pre_hook_args"?: unknown | null,
+      "post_hook_url": string | null,
+      "post_hook_args"?: unknown | null,
       "created_at": string
     } | null,
     "stt_text_normalization_locale"?: string | null,
@@ -821,10 +832,16 @@ const templates = await getSessionTemplates({ apiKey });
       "created_at": string
     } | null,
     "agent": string | null,
+    "interactive_agent_config"?: {
+      "interactiveagentconfig_id": string,
+      "name": string,
+      "description": string,
+      "intro_message": string,
+      "organization": string | null
+    } | null, // set on an agent template; prompt and llm_type are then null
     "padding_left": number | null,
     "padding_top": number | null,
     "padding_height": number | null,
-    "extra_data": object | null,
     "mcp_servers"?: [
       {
         "mcpserver_id": string,
@@ -832,8 +849,7 @@ const templates = await getSessionTemplates({ apiKey });
         "description"?: string,
         "url": string,
         "transport_protocol"?: string,
-        "server_timeout_sec"?: number,
-        "extra_data"?: object | null
+        "server_timeout_sec"?: number
       }
     ],
     "created_at": string,
@@ -867,59 +883,6 @@ const template = await getSessionTemplate({
 
 **Returns:** A single SessionTemplate object (same schema as array element above)
 
-### Make TTS
-
-```typescript
-function makeTTS(options: {
-  sessionId: string;
-  text: string;
-  locale?: string;
-  output_format?: TTSOutputFormat;
-}): Promise<TTSResponse>;
-
-type TTSOutputFormat =
-  | "pcm" | "pcm_24000" | "pcm_44100"
-  | "wav" | "wav_24000" | "wav_44100"
-  | "mp3" | "mp3_44100";
-
-interface TTSResponse {
-  audio: string;
-  locale?: string;
-  normalized_text?: string;
-}
-```
-
-| Field | Required | Description |
-|-------|----------|-------------|
-| `sessionId` | Yes | Active session ID |
-| `text` | Yes | Text to synthesize |
-| `locale` | No | Language/locale code for TTS (e.g., `"ko"`, `"en"`) |
-| `output_format` | No | Audio output format. One of `TTSOutputFormat`; the suffix is the sample rate in Hz. Defaults to the server's `"mp3"`. |
-
-```typescript
-import { makeTTS } from "perso-interactive-sdk-web/client";
-
-const result = await makeTTS({
-  sessionId: "<session_id>",
-  text: "Hello, world!",
-  locale: "en",         // optional
-  output_format: "wav", // optional
-});
-// result.audio contains Base64-encoded audio data
-// result.locale is the locale the voice resolved to
-// result.normalized_text is the text after the session's normalization config ran
-```
-
-**Returns:** Object with the Base64-encoded audio, the resolved locale and the normalized text. The two extra fields are typed optional: the SDK returns the parsed body without validating it, so nothing enforces their presence.
-
-```JSON
-{
-  "audio": string,
-  "locale": string,
-  "normalized_text": string
-}
-```
-
 ### Streaming TTS (PCM)
 
 Streaming TTS is reached through [`Session.processStreamingTTS()`](#stream-tts-audio-from-text). There is no standalone helper: the stream reports through the session's chat state and error handler, so giving it a second surface would split that ownership.
@@ -932,7 +895,7 @@ interface StreamingTTSStream extends AsyncIterable<Uint8Array> {
 }
 ```
 
-The call resolves once the stream is established; a request the server rejects surfaces during iteration as a `TTSError`, not before it. Iterating yields raw PCM chunks in arrival order.
+The call resolves once the stream is established; a request the server rejects surfaces during iteration as a `TTSError`, not before it. It resolves `undefined` instead when the text is empty after filtering or the connection cannot be opened (the latter reported to the error handler), so check the result before iterating. Iterating yields raw PCM chunks in arrival order.
 
 ```typescript
 import { PcmStreamDecoder } from "perso-interactive-sdk-web/client";
@@ -941,10 +904,12 @@ const stream = await session.processStreamingTTS("Hello, world!", {
   output_format: "pcm_24000", // optional
 });
 
-const decoder = new PcmStreamDecoder();
-for await (const chunk of stream!) {
-  const samples = decoder.decode(chunk); // Float32Array, [-1, 1]
-  // feed `samples` to playback at `stream.sampleRate`
+if (stream) {
+  const decoder = new PcmStreamDecoder();
+  for await (const chunk of stream) {
+    const samples = decoder.decode(chunk); // Float32Array, [-1, 1]
+    // feed `samples` to playback at `stream.sampleRate`
+  }
 }
 ```
 
@@ -952,17 +917,17 @@ for await (const chunk of stream!) {
 
 #### Only a streamable voice may stream
 
-The session's `tts_type.streamable` decides whether the streaming path is available to the session at all. The SDK reads the session row once when the session is created and enforces it:
+The session's `tts_type.streamable` decides whether the streaming path is available to the session at all. The SDK reads the session row when the session is created and enforces it:
 
 | `tts_type.streamable` | `processStreamingTTS()` | `processTTS()` |
 |-----------------------|-------------------------|----------------|
-| `true` | Streams | Streams internally and returns one reassembled `Blob` |
-| `false` | Rejects with `TTSNotStreamableError` before any request | Uses `POST /tts/` |
-| `null` or absent | Rejects with `TTSNotStreamableError` | Uses `POST /tts/` |
-| `tts_type` is `null` (session created without TTS) | Rejects with `TTSNotStreamableError` | Uses `POST /tts/` |
-| The row could not be read | Rejects with `TTSNotStreamableError`; the next call reads the row again | Uses `POST /tts/` |
+| `true` | Streams | Returns a WAV `Blob` when `output_format` is omitted or is `'pcm'` or `'pcm_24000'`; any other format fails with a `TTSError` |
+| `false` | Rejects with `TTSNotStreamableError` before any request | Returns the whole clip in the requested format (MP3 by default) |
+| `null` or absent | Rejects with `TTSNotStreamableError` | As for `false`; if the voice in fact streams, a call with no `output_format` (the MP3 default) or any format other than `'pcm'`/`'pcm_24000'` fails with a `TTSError`; with those two, the bytes come back headerless |
+| `tts_type` is `null` (session created without TTS) | Rejects with `TTSNotStreamableError` | As for `false` |
+| The row could not be read | Rejects with `TTSNotStreamableError`; the next call reads the row again | As for `false`; if the voice in fact streams, a call with no `output_format` (the MP3 default) or any format other than `'pcm'`/`'pcm_24000'` fails with a `TTSError`; with those two, the bytes come back headerless. The next call reads the row again |
 
-`processStreamingTTS()` requires a confirmed `true` — the absence of a `false` is not enough, because a request built on an unconfirmed flag can only fail later and less clearly. It rejects rather than reporting through the error handler because the TTS type is fixed for the session's lifetime: no retry can make that session stream, so the caller has to change transport. `processTTS()` works on every voice and is the documented fallback; it is never gated, only routed.
+`processStreamingTTS()` requires a confirmed `true` — the absence of a `false` is not enough, because a request built on an unconfirmed flag can only fail later and less clearly. It rejects rather than reporting through the error handler because once the session row reports a TTS type, it is fixed for the session's lifetime: no retry can make that session stream. The fix is in session creation — pick a `tts_type` whose `streamable` is `true` (see [Get TTS list](#get-tts-list)), or create the session from a session template whose `tts_type.streamable` is `true`. `processTTS()` is never gated.
 
 A failed lookup is not cached as an answer, so a transient network fault does not cost the session its streaming transport for the rest of its life — the next `processStreamingTTS()` call reads the row again.
 
@@ -981,15 +946,14 @@ Whether audio actually arrives while it is being synthesized is decided by the T
 
 > **`streamable` governs availability, not latency.** A `streamable: true` voice may still deliver everything at the end. Read the flag as the server's statement about whether streaming may be used for the session — which is what the SDK enforces — and treat progressive delivery as a property of the provider that no flag announces.
 >
-> **The value is per-environment server data and is corrected independently of the SDK.** The same voice can be streamable on one environment and gated on another. Check the environment you target with `getSessionInfo()` rather than assuming a voice's value carries across.
+> **The value is server data and can change without an SDK release.** Read it for the session with `getSessionInfo()` rather than assuming it.
 
 ### PersoUtilServer
 
 > **Server-side only**: Available from `perso-interactive-sdk-web/server`.
 
-Server-side alias for the internal `PersoUtil` class. Exposes low-level static methods
-for direct API calls (e.g., `getLLMs`, `getPrompts`, `getModelStyles`).
-Most users should prefer the top-level convenience functions instead.
+Server-side alias for the internal `PersoUtil` class, kept for internal use. Use the
+top-level functions above (for example `getLLMs({ apiKey })`) instead.
 
 ### Get session info
 
@@ -1020,11 +984,12 @@ interface SessionInfo {
   session_id: string;
   client_sdp: string | null;
   server_sdp: string | null;
-  prompt: Prompt;
+  prompt: Prompt | null;   // null on an interactive-agent session
   document?: string | null;
-  llm_type: LLMType;
+  llm_type: LLMType | null; // null on an interactive-agent session
+  interactive_agent_config?: InteractiveAgentConfig | null; // null or absent when no agent is configured
   model_style: ModelStyle;
-  tts_type: TTSType;
+  tts_type: TTSType | null; // null on a session created without TTS
   stt_type: STTType | null;
   text_normalization_config: TextNormalizationConfig | null;
   text_normalization_locale: string | null;
@@ -1040,7 +1005,6 @@ interface SessionInfo {
   padding_top: number | null;
   padding_height: number | null;
   background_image: BackgroundImage | null;
-  extra_data?: unknown | null;
   capability: SessionCapability[];
   mcp_servers: MCPServer[];
 }
@@ -1052,6 +1016,12 @@ Object-valued configuration fields are nullable even where the wire schema marks
 them required: a session created without a background image or a normalization
 config omits them, and a non-null promise here would turn a missing field into a
 property access on `null`.
+
+`interactive_agent_config` is set when an interactive agent runs the session's LLM
+turns; `prompt` and `llm_type` are then `null`. See [Interactive agent](#interactive-agent).
+The field is optional on `SessionInfo` and `SessionTemplate`: it is `null` or absent
+when no agent is configured, so check it with `if (info.interactive_agent_config)`.
+Objects you build yourself (test mocks, fixtures) can leave it out.
 
 `stt_type` is the field the SDK reads to decide which interaction mode is available.
 `stt_type.mode === 'STREAMING'` requires `startRealtimeSTT()`; `NON_STREAMING`
@@ -1066,21 +1036,6 @@ without a protocol bump. Known values are `GRACEFUL_TERMINATION`,
 
 ## Session
 
-### Send a message to the AI avatar
-
-> **Deprecated.** `processChat()` predates the step-controlled pipeline and is marked `@deprecated`. It still works and its behavior is unchanged, but new integrations should use [processLLM](#stream-llm-responses-with-full-control-advanced) → [processTTS](#generate-tts-audio-from-text) → [processSTF](#send-audio-to-stf-pipeline), which exposes each step. `processCustomChat()` belongs to the same family and is also deprecated.
-
-```typescript
-/** @deprecated Use processLLM() -> processTTS() -> processSTF() instead. */
-function processChat(message: string): Promise<void>;
-```
-
-'message' must not be empty
-
-ChatState.LLM is set in the 'Chat states'.  
-While the AI avatar is preparing a response, ChatState.ANALYZING is set in 'Chat states'.  
-When speaking begins, ChatState.SPEAKING is set in 'Chat states'.
-
 ### Stream LLM responses with full control (Advanced)
 
 ```typescript
@@ -1093,7 +1048,7 @@ function processLLM(options: ProcessLLMOptions): AsyncGenerator<LLMStreamChunk>;
 
 **Returns:** `AsyncGenerator<LLMStreamChunk>` - An async generator that yields streaming chunks
 
-This method provides fine-grained control over LLM streaming responses. Unlike `processChat()`, it:
+This method provides fine-grained control over LLM streaming responses. It:
 - Does NOT automatically trigger TTS/avatar speech
 - Does NOT automatically update chat logs
 - Sets `ChatState.LLM` for the duration of the turn; never sets `ANALYZING`/`SPEAKING`
@@ -1118,8 +1073,8 @@ for await (const chunk of session.processLLM({
     console.log('Streaming:', chunk.message);
     if (chunk.finish) {
       console.log('Complete response:', chunk.message);
-      // Optionally trigger avatar speech
-      session.processTTSTF(chunk.message);
+      // Optionally trigger avatar speech, unless abort() cut the reply short
+      if (!controller.signal.aborted) session.processTTSTF(chunk.message);
     }
   } else if (chunk.type === 'tool_call') {
     console.log('Tool called:', chunk.tool_calls);
@@ -1140,6 +1095,10 @@ Failures are yielded, not thrown. Every failure — an LLM protocol error, the c
 ```typescript
 // Cancel the stream
 controller.abort();
+// An AbortController cannot be reset: create a new one for every turn.
+// processLLM() with an already-aborted signal ends at once with no chunks.
+// Aborted after text arrived, the stream still ends with one `finish: true`
+// message chunk holding the partial reply: check `signal.aborted` before speaking it.
 
 // Or break from the loop
 for await (const chunk of session.processLLM({ message: "..." })) {
@@ -1241,33 +1200,6 @@ const result = await session.transcribeAudioDetailed(audioBlob, 'ko');
 console.log(result.text);
 ```
 
-### Custom LLM response (Deprecated)
-
-```typescript
-/** @deprecated Use processTTSTF() with explicit history management instead. */
-function processCustomChat(message: string): void;
-```
-
-'message' must not be empty
-
-> **Deprecated**: This function is deprecated. Use `processTTSTF()` instead. Note that `processTTSTF()` appends only to the legacy history used by the deprecated `processChat()`; the entry is not visible to `getMessageHistory()` and is not used as context by `processLLM()`.
-
-This function makes the AI avatar speak the response message generated by a custom LLM. This function does not invoke the internal LLM.
-
-While the AI avatar is preparing a response, ChatState.ANALYZING is set in 'Chat states'.  
-When speaking begins, ChatState.SPEAKING is set in 'Chat states'.
-
-**Important Notes:**
-
-- Does not manage messageHistory automatically
-- `subscribeChatLog` is not available when using this function
-- `subscribeChatStates` cannot handle ChatState.LLM (only ANALYZING and SPEAKING states are triggered)
-- Use this function when you want to integrate your own custom LLM instead of using the internal LLM
-
-**Related methods:**
-- `processTTSTF()` - Recommended replacement; adds the message to the chat log and to the legacy `processChat()` history only (not to `getMessageHistory()`, not to `processLLM()` context)
-- `processLLM()` - For custom LLM integration with streaming support
-
 ### AI avatar speaks the 'message'
 
 ```typescript
@@ -1297,24 +1229,24 @@ function processTTS(
 | `message`          | Yes      | Text to convert to speech audio                                    |
 | `options`          | No       | Options object                                                     |
 | `options.resample` | No       | Whether to resample audio to TTS target sample rate (default: `false`) |
-| `options.locale` | No       | Language locale code for TTS (e.g., `'ko'`, `'en'`). Passed to the TTS API when specified. |
-| `options.output_format` | No       | Audio output format. One of `TTSOutputFormat` (`'pcm'`, `'pcm_24000'`, `'pcm_44100'`, `'wav'`, `'wav_24000'`, `'wav_44100'`, `'mp3'`, `'mp3_44100'`). Passed to the TTS API when specified. **Ask for a `wav*` or `mp3*` format here** — see the PCM note below. |
+| `options.locale` | No       | Language locale code for TTS (e.g., `'ko'`, `'en'`). Overrides the voice's locale when specified. |
+| `options.output_format` | No       | Audio output format. One of `TTSOutputFormat` (`'pcm'`, `'pcm_24000'`, `'pcm_44100'`, `'wav'`, `'wav_24000'`, `'wav_44100'`, `'mp3'`, `'mp3_44100'`). Defaults to WAV on a streamable voice and MP3 on any other. On a voice that is not streamable, **ask for a `wav*` or `mp3*` format** — see the PCM note below. |
 
-**Returns:** `Blob` containing the audio, or `undefined` if the message is empty after filtering, if the request failed (the `TTSError` goes to the error handler), or if the turn was interrupted by `clearBuffer()`. The `Blob` is `audio/wav` on the streaming path and when `resample: true`; on the `POST /tts/` path with the default `resample: false` the server's container is returned unchanged (e.g. `audio/mpeg` for mp3).
+**Returns:** `Blob` containing the audio, or `undefined` if the message is empty after filtering, if the request failed (the `TTSError` goes to the error handler), if the turn was interrupted by `clearBuffer()` or `stopSession()`, or if the session is already closed (after `stopSession()`, or after the session ended on a heartbeat failure; the call itself reports nothing). A dropped WebSocket alone does not close the session: the next call reconnects, and a failure is reported as a `TTSError`. The `Blob` is `audio/wav` on a streamable voice and when `resample: true` succeeds; on any other voice, with the default `resample: false`, the server's container is returned unchanged (e.g. `audio/mpeg` for mp3, the default when no `output_format` is given). If resampling fails on a streamable voice, the error goes to the error handler and the call resolves `undefined`; on any other voice the server's container is returned unchanged.
 
 This function converts text to speech audio without making the AI avatar speak. Use this when you need the TTS audio file separately.
 
-On a session whose `tts_type.streamable` is `true`, the audio is synthesized progressively and reassembled here, so the clip is ready sooner. That is a transport detail — the return value is a single `Blob` either way, and callers need no branch for it. This faster path carries PCM only, so an `options.output_format` other than `'pcm'`/`'pcm_24000'` — and any non-streamable voice — produces the container formats (mp3/wav) instead. See [Only a streamable voice may stream](#only-a-streamable-voice-may-stream).
+On a session whose `tts_type.streamable` is `true`, the clip comes back as WAV; on any other voice it comes back in the requested format (MP3 by default). The return value is a single `Blob` either way, and callers need no branch for it. A streamable voice accepts only `'pcm'`/`'pcm_24000'`, so any other `options.output_format` on one fails with a `TTSError`; omit `output_format` to get WAV. See [Only a streamable voice may stream](#only-a-streamable-voice-may-stream).
 
-> **PCM formats do not survive this path.** `TTSOutputFormat` is the endpoint's
-> format list, and `processTTS` decodes what it receives. The `pcm*` formats
-> arrive headerless, and on the one-shot `POST /tts/` path — a voice that is not
-> streamable, or `'pcm_44100'` on any voice — there is no sample rate on the wire
-> to build a container from, so the returned `Blob` is not playable. Ask for a
-> `wav*` or `mp3*` format here. Raw PCM is reached through
-> [`processStreamingTTS()`](#stream-tts-audio-from-text), whose decoder knows the
-> rate by contract, and through `makeTTS()`, which hands back the Base64 payload
-> for you to decode yourself.
+> **PCM formats outside a streamable voice are not playable.** `TTSOutputFormat`
+> lists every format the server can produce, and `processTTS` decodes what it receives. The `pcm*` formats
+> arrive headerless. On a voice that is not streamable, `processTTS` returns
+> those bytes without building a container, so the `Blob` is not playable; ask
+> for a `wav*` or `mp3*` format there. Such a `Blob` is typically typed
+> `audio/wav`, so do not branch on `blob.type` to detect it. On a streamable voice only
+> `'pcm'`/`'pcm_24000'` is accepted; `'pcm_44100'` fails with a `TTSError`. Raw PCM is reached
+> through [`processStreamingTTS()`](#stream-tts-audio-from-text), whose decoder
+> knows the rate by contract.
 
 While processing, ChatState.TTS is set in the 'Chat states'.
 
@@ -1331,7 +1263,8 @@ if (audioBlob) {
   audio.onended = () => URL.revokeObjectURL(audioUrl);
 }
 
-// With locale and output format
+// With locale and output format (a voice that is not streamable;
+// on a streamable voice, omit output_format)
 const audioBlob = await session.processTTS("Hello, world!", {
   resample: false,
   locale: "en",
@@ -1341,7 +1274,7 @@ const audioBlob = await session.processTTS("Hello, world!", {
 
 **Error handling:**
 
-If an error occurs during TTS processing, a `TTSError` is passed to the error handler set via `setErrorHandler()`.
+If an error occurs during TTS processing, a `TTSError` is passed to the error handler set via `setErrorHandler()`; a resampling failure on a streamable voice arrives as a plain `Error`.
 
 ### Stream TTS audio from text
 
@@ -1361,13 +1294,13 @@ function processStreamingTTS(
 | `options.locale` | No | Language locale code for TTS (e.g., `'ko-KR'`) |
 | `options.output_format` | No | Accepted for source compatibility and otherwise **ignored** — the streaming path always uses `pcm_24000` (24 kHz mono), which is the rate `stream.sampleRate` reports |
 
-**Returns:** A `StreamingTTSStream`, or `undefined` if the message is empty after filtering or the streaming connection could not be opened (reported to `setErrorHandler()` as a `TTSError` whose `.code` carries the connection reason).
+**Returns:** A `StreamingTTSStream`, or `undefined` if the message is empty after filtering or the streaming connection could not be opened (reported to `setErrorHandler()` as a `TTSError` whose `.code` carries the connection reason), or the call was interrupted by `clearBuffer()` or `stopSession()` before the stream opened (not reported to the error handler; see [Stop AI avatar speaking](#stop-ai-avatar-speaking)).
 
 The streaming counterpart of `processTTS()`. Where that resolves with a finished `Blob`, this resolves as soon as the stream is established and hands back a stream of PCM chunks, so playback can start on the first chunk instead of the last. Emoji stripping and terminal punctuation match `processTTS()`.
 
 `ChatState.TTS` is held from the call until the stream reaches a terminal state — drained, cancelled, or failed — so the state tracks audible output rather than just the request.
 
-**Requires a session whose TTS type is streamable.** Unless `tts_type.streamable` is `true` the call rejects with `TTSNotStreamableError` before any request goes out; fall back to `processTTS()`, which works on every voice. See [Only a streamable voice may stream](#only-a-streamable-voice-may-stream) for the full table, plus [Streaming TTS (PCM)](#streaming-tts-pcm) for the PCM contract, the decoder, and why progressive delivery depends on the voice.
+**Requires a session created with a streamable voice.** Pick `tts_type` from the [`getTTSs()`](#get-tts-list) entries whose `streamable` is `true`, or create the session from a session template whose `tts_type.streamable` is `true`; otherwise the call rejects with `TTSNotStreamableError` before any request goes out (a message that is empty after filtering resolves `undefined` before this check). See [Only a streamable voice may stream](#only-a-streamable-voice-may-stream) for the full table, plus [Streaming TTS (PCM)](#streaming-tts-pcm) for the PCM contract, the decoder, and why progressive delivery depends on the voice.
 
 **Example usage:**
 
@@ -1392,21 +1325,29 @@ await stream.cancel();
 
 **Error handling:**
 
-Only a streaming connection that cannot be opened makes the method resolve with `undefined`; that failure is reported to the error handler as a `TTSError` whose `.code` carries the connection reason (an open string such as `ws_closed` or `ws_session_not_ready`). Every later failure — a TTS protocol error, no audio for 30 s (`tts_idle_timeout`), the connection dropping mid-request, a top-level transport `error`, or text over 4,000 characters (raised locally, `code: 'tts_stream_error'`) — is a `TTSError` that is passed to the error handler **and** thrown from the iteration, so wrap `for await` in `try`/`catch`. `underlyingError.errorCode` is `0` for all of these; branch on `.code`. `cancel()` ends the iteration silently: nothing is thrown and nothing reaches the error handler. A failure is delivered when the iterator reaches it — a stream that is neither iterated nor cancelled reports nothing and keeps `ChatState.TTS` set — so always consume the stream or call `cancel()`.
+The method resolves with `undefined` when the text is empty after filtering or the streaming connection cannot be opened; a connection failure is reported to the error handler as a `TTSError` whose `.code` carries the connection reason (an open string such as `ws_closed` or `ws_session_not_ready`). Every later failure — a TTS protocol error, the connection dropping mid-request, or a top-level transport `error` — is a `TTSError` that is passed to the error handler **and** thrown from the iteration, so wrap `for await` in `try`/`catch`. `underlyingError.errorCode` is `0` for all of these; branch on `.code`. `cancel()` and `stopSession()` end the iteration silently: nothing is thrown and nothing reaches the error handler. A failure is delivered when the iterator reaches it — a stream that is neither iterated nor cancelled reports nothing and keeps `ChatState.TTS` set — so always consume the stream or call `cancel()`.
 
-A non-streamable voice is the one failure that rejects the call itself rather than going to the error handler:
+`TTSNotStreamableError` is the one failure that rejects the call itself rather than going to the error handler. It is usually a setup error: create the session with a streamable voice as described above. If the session could not be read, a later call may succeed.
 
 ```typescript
 import { TTSNotStreamableError } from "perso-interactive-sdk-web/client";
 
+let stream;
 try {
-  const stream = await session.processStreamingTTS("Hello, world!");
+  stream = await session.processStreamingTTS("Hello, world!");
 } catch (error) {
   if (error instanceof TTSNotStreamableError) {
-    const audioBlob = await session.processTTS("Hello, world!");
+    // Usually a setup error: create the session with a tts_type whose `streamable` is true.
+    console.error(`TTS type ${error.ttsType ?? "unknown"} cannot stream`);
   }
+  throw error;
+}
+if (stream) {
+  // consume `stream` as in the example above
 }
 ```
+
+`processTTS()` works on every voice, but it returns the whole clip at once, so it does not replace a stream.
 
 ### How audio reaches the avatar (STF)
 
@@ -1417,7 +1358,7 @@ There are two paths, and the difference is **who produces the audio**:
 | Path | Audio source |
 |------|--------------|
 | `processSTF(audio)` | **Client** — a file, the microphone, an external TTS, … |
-| `processTTSTF(text)` / `processChat(text)` | **Server** — you send text and the server synthesizes it |
+| `processTTSTF(text)` | **Server** — you send text and the server synthesizes it |
 
 The `processTTSTF` path sends only text, so there is no round-trip of downloading audio and re-uploading it; synthesis and lip-sync both run server-side. Both paths report completion the same way, so their ChatState transitions are identical.
 
@@ -1428,7 +1369,7 @@ The two paths also differ in session setup. Because `processSTF` sends client-pr
 ### Send audio to STF pipeline
 
 ```typescript
-function processSTF(audio: StfAudioSource, format?: string, message?: string): Promise<void>;
+function processSTF(audio: StfAudioSource, message?: string): Promise<void>;
 
 type StfPcmChunk = Float32Array | Int16Array | Uint8Array | ArrayBuffer;
 type StfAudioSource = Blob | ReadableStream<StfPcmChunk> | AsyncIterable<StfPcmChunk>;
@@ -1437,7 +1378,6 @@ type StfAudioSource = Blob | ReadableStream<StfPcmChunk> | AsyncIterable<StfPcmC
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `audio` | Yes | A finished clip (`Blob` — any container the browser can decode; WAV is parsed directly, everything else goes through `decodeAudioData`), or a live source (`ReadableStream` / `AsyncIterable` of PCM chunks) whose own end closes the turn. |
-| `format` | No | Legacy format hint, **ignored** — a Blob's container is detected from the audio bytes. Kept so existing call sites keep compiling. |
 | `message` | No | Optional text caption echoed on the server's `stf` response. Defaults to an empty string. |
 
 Sends audio to the STF (Speech-To-Face) pipeline. The audio streams to the server, which begins
@@ -1462,6 +1402,7 @@ is reported by the server's `stf` response, which drives the `SPEAKING` state.
 - `STFError` with `code: 'decode'` if a clip cannot be decoded
 - `STFError` if the turn otherwise fails — `reason` plus an open-string `code`. See [STFError](#stferror)
 - The source's own error, when a live source fails mid-utterance — audio already delivered still plays
+- `TypeError` when called with three arguments, the removed 1.x `(audio, format, message)` form
 
 A `clearBuffer()` interruption and a server rejection do **not** throw here: the call **resolves**
 instead (see **Cancellation** and **Server rejection** below).
@@ -1481,12 +1422,12 @@ common cause is a server that does not implement streaming STF; that error is th
 ```typescript
 // Finished clip — any decodable container
 const audioBlob = new Blob([audioData], { type: 'audio/wav' });
-await session.processSTF(audioBlob, undefined, 'Hello');
+await session.processSTF(audioBlob, 'Hello');
 
 // TTS output works the same way:
 const ttsBlob = await session.processTTS('Hello');
 if (ttsBlob) {
-  await session.processSTF(ttsBlob, undefined, 'Hello');
+  await session.processSTF(ttsBlob, 'Hello');
 }
 
 // Live source — audio still being produced (external streaming TTS, mic, ...)
@@ -1495,11 +1436,11 @@ async function* livePcm(): AsyncIterable<Float32Array> {
     yield chunk; // mono 24 kHz Float32
   }
 }
-await session.processSTF(livePcm(), undefined, 'Hello'); // turn opens at the first chunk
+await session.processSTF(livePcm(), 'Hello'); // turn opens at the first chunk
 
 // A fetch body of raw PCM is already a valid live source:
 const res = await fetch(url, { method: 'POST', body: JSON.stringify({ text, format: 'pcm_24000' }) });
-await session.processSTF(res.body!, undefined, text);
+await session.processSTF(res.body!, text);
 ```
 
 **Which one to pass**
@@ -1513,7 +1454,8 @@ await session.processSTF(res.body!, undefined, text);
 | A very long clip | Live source | A `Blob` queues its whole decoded PCM at once |
 
 A live source has one contract: **each chunk must already be mono 24 kHz.** The chunks carry no
-sample-rate metadata, so the SDK cannot verify or resample them per chunk.
+sample-rate metadata, so the SDK cannot verify or resample them per chunk. The rate is exported as
+`STF_STREAM_SAMPLE_RATE` (24000) from `perso-interactive-sdk-web/client`.
 
 > **Compressed audio cannot be a live source.** Live sources take raw PCM only — partial mp3/opus/webm
 > chunks cannot be progressively decoded. Ask your provider for a raw output such as `pcm_24000`, or
@@ -1564,8 +1506,9 @@ You can stop the AI avatar's response. If called before speech starts, the pendi
 This is the barge-in call. Beyond the server-side speech buffer it cancels everything the SDK is driving on the caller's behalf:
 
 - the active STF turn — a pending `processSTF()` **resolves**, and a live source stops being pulled
-- the deprecated `processChat()` job
-- any streaming TTS request — a cancel is sent at once (not deferred to the next chunk), a pending `processTTS()` resolves `undefined`, and an open `processStreamingTTS()` stream ends silently with no further chunks and nothing reported to the error handler
+- any TTS request in flight — a cancel is sent at once (not deferred to the next chunk), a pending `processTTS()` resolves `undefined`, and an open `processStreamingTTS()` stream ends silently with no further chunks and nothing reported to the error handler
+
+A call that was already in flight when `clearBuffer()` ran stays cancelled. Calls your app makes afterwards speak as usual, so also stop whatever is still producing the interrupted reply, such as your own LLM loop or a `processLLM()` generator (see below).
 
 It does **not** cancel a `processLLM()` generator the caller is iterating. Pass an `AbortSignal` in `ProcessLLMOptions` and abort it instead.
 
@@ -1593,13 +1536,13 @@ session it returns the stream synchronously, but the loop throws `STTError`
 `code: 'mode_unsupported'` before the mic opens. Choose the behavior by passing
 the appropriate `stt_type` to `createSessionId()`.
 
+Both checks read the session's STT type from the session row. If that lookup
+fails, neither method rejects up front: `startProcessSTT()` records as usual and
+`startRealtimeSTT()` opens the microphone, and the server reports a mismatched
+mode instead (a `STREAMING` session then fails on `stopProcessSTT()`).
+
 Discover which types support streaming with `getSTTs()`, whose `mode` and
 `end_of_turn_detection` fields identify them.
-
-> **Server requirement:** streaming STT needs a backend that serves
-> `/api/v1/settings/stt_type/v2/`. Against an older server all STT types are
-> treated as `NON_STREAMING`. Since SDK 1.8.0 it also needs server 2026.09.06 or
-> later, which speaks the `realtime_stt.*` stream frames.
 
 #### What the caller has to know
 
@@ -1670,7 +1613,9 @@ recorded locally (WAV) and sent for transcription when `stopProcessSTT()` is cal
 
 On a `STREAMING` session this call rejects immediately with `STTError`
 `code: 'mode_unsupported'` before the microphone opens. Use
-[`startRealtimeSTT()`](#realtime-stt-event-stream) there instead.
+[`startRealtimeSTT()`](#realtime-stt-event-stream) there instead. If the session
+row cannot be read, the mode check is skipped and recording proceeds; see
+[STT interaction modes](#stt-interaction-modes).
 
 **How it works:**
 1. Records the microphone (client-side)
@@ -1678,7 +1623,7 @@ On a `STREAMING` session this call rejects immediately with `STTError`
 3. Returns the transcribed text via `stopProcessSTT()`
 
 **Throws:**
-- `STTError` `code: 'mode_unsupported'` on a `STREAMING` session — use `startRealtimeSTT()` instead
+- `STTError` `code: 'mode_unsupported'` on a `STREAMING` session — use `startRealtimeSTT()` instead (skipped when the session row cannot be read)
 - `Error` if already recording
 - `Error` if microphone access is denied
 
@@ -1722,7 +1667,8 @@ try {
 
   if (text.trim().length > 0) {
     // Drive the pipeline yourself
-    for await (const chunk of session.processLLM({ message: text })) {
+    for await (const chunk of session.processLLM({ message: text.trim() })) {
+      if (chunk.type === 'error') throw chunk.error;
       if (chunk.type === 'message' && chunk.finish) {
         session.processTTSTF(chunk.message);
       }
@@ -1731,6 +1677,8 @@ try {
 } catch (error) {
   if (error instanceof STTError) {
     console.error('STT failed:', error.code, error.message);
+  } else {
+    console.error('Turn failed:', error);
   }
 }
 ```
@@ -1801,17 +1749,22 @@ no separate cancel.
 a dropped socket, `stopSession()`), or as the browser's error when the microphone
 is denied. A session whose STT type is not `STREAMING` throws `STTError`
 `code: 'mode_unsupported'` before the microphone opens — there is no fallback to
-recording.
+recording. If the session row cannot be read, the check is skipped: the
+microphone opens and the server decides.
 
 **Isolated from the rest of the session.** The cycle does not feed
-`setSttResultCallback()` or the error handler, and needs no prior setup.
+the error handler, and needs no prior setup.
 `clearBuffer()` leaves it running, so a barge-in stops the avatar without ending
 the listening cycle. It does take the session's single STT slot: `startRealtimeSTT()`
 throws synchronously and `startProcessSTT()` rejects while a cycle is open, and the
 slot is held until `finished` (the server allows one stream per connection).
 `isSTTRecording()` returns `true` for that span, and the `RECORDING` chat state is
-on while the cycle is open. Under end-of-turn detection, an utterance that echoes
-what the avatar just spoke is dropped before it reaches the `for await` loop.
+on while the cycle is open. Under end-of-turn detection, an utterance that closely
+matches one of the last three lines the avatar spoke through `processTTSTF()` is
+dropped before it reaches the `for await` loop. Utterances shorter than three words
+are never dropped. Words are counted by spaces, so text written without spaces, such
+as Japanese or Chinese, is never dropped. Speech sent with `processSTF()` is not
+compared; on that path rely on the browser's echo cancellation or headphones.
 
 **Time limits are the app's call.** There is no `timeout` option. The server bounds
 every stream on its own: past 600 s (3600 s under end-of-turn detection) it ends with
@@ -1852,7 +1805,10 @@ for await (const event of stt) {
     await session.clearBuffer(); // stops the avatar; the cycle keeps listening
   }
   if (event.type === 'utterance') {
-    for await (const chunk of session.processLLM({ message: event.text })) {
+    const message = event.text.trim();
+    if (message.length === 0) continue; // processLLM() throws on ''
+    for await (const chunk of session.processLLM({ message })) {
+      if (chunk.type === 'error') { console.error('LLM error:', chunk.error); break; }
       if (chunk.type === 'message' && chunk.finish) session.processTTSTF(chunk.message);
     }
   }
@@ -1915,40 +1871,6 @@ if (session.lastRecordedAudioFile) {
 }
 ```
 
-### ~~startVoiceChat~~ (Deprecated)
-
-```typescript
-/** @deprecated Use startProcessSTT() instead. */
-function startVoiceChat(): void;
-```
-
-> **Deprecated**: This method is deprecated and will be removed in a future version. Use `startProcessSTT()` instead.
-
-**Migration:** Use `startProcessSTT()` for STT recording.
-
-### ~~stopVoiceChat~~ (Deprecated)
-
-```typescript
-/** @deprecated Use stopProcessSTT() instead. */
-function stopVoiceChat(): void;
-```
-
-> **Deprecated**: This method is deprecated and will be removed in a future version. Use `stopProcessSTT()` instead.
-
-**Migration:** Use `stopProcessSTT()` for STT transcription.
-
-### Get user's audio stream (Deprecated)
-
-> ⚠️ **Deprecated**: Legacy voice chat mode will be removed in a future version.
-
-```typescript
-function getLocalStream(): MediaStream | null;
-```
-
-**Returns:** `MediaStream | null` — `null` if not in legacy voice chat mode.
-
-Only available in legacy voice chat mode. Returns `null` otherwise.
-
 ### Get AI avatar's media(video + audio) stream
 
 ```typescript
@@ -1998,15 +1920,17 @@ function onClose(callback: (manualClosed: boolean) => void): () => void;
 
 | Parameter | Description |
 |-----------|-------------|
-| `callback` | Callback function invoked when the session is closed |
+| `callback` | Callback function invoked once, when the session closes |
 
 **Callback parameter:**
 
 | Parameter | Description |
 |-----------|-------------|
-| `manualClosed` | `true` if the user closed the session themselves, `false` if quota exceeded or network error occurred |
+| `manualClosed` | `true` if the user closed the session with `stopSession()`, `false` if it closed first for another reason: quota exceeded, a network error, or a connection timeout |
 
 **Returns:** `removeOnClose` - function to remove the callback
+
+The callback runs once per session, with the reason the session first closed. `stopSession()` is not followed by a `false` call, and `stopSession()` on a session that the server or the network already closed does not call it again with `true`. Do your cleanup on every call rather than only when `manualClosed` is `true`. Subscribe before the session closes: the call is not replayed, so a callback added after the close never runs.
 
 In non-WebRTC mode — a session created without the STF capability (no `using_stf_webrtc`), so there is no `Perso` connection — the callback never fires and a no-op unsubscribe is returned. Such a session is kept alive by a heartbeat instead; detect its termination through `setErrorHandler()`, which receives the heartbeat failure that closes it.
 
@@ -2056,22 +1980,6 @@ function subscribeChatStates(
 
 Receive 'Chat states' changes during conversation.
 
-### Set STT result callback (deprecated)
-
-```typescript
-function setSttResultCallback(callback: (text: string) => void): () => void;
-```
-
-**Deprecated.** Serves only the legacy DataChannel voice-chat path
-([`startVoiceChat()`](#startvoicechat-deprecated)). Take the transcript from
-[`stopProcessSTT()`](#stop-stt-recording-and-transcribe)'s return value on a
-`NON_STREAMING` session, or iterate [`startRealtimeSTT()`](#realtime-stt-event-stream)
-on a `STREAMING` session.
-
-The callback receives the text of each committed utterance from the legacy path
-only. It does not fire from `startProcessSTT()` / `stopProcessSTT()` or from a
-`startRealtimeSTT()` cycle.
-
 ### Set error handler
 
 ```typescript
@@ -2080,7 +1988,7 @@ function setErrorHandler(callback: (error: Error) => void): () => void;
 
 | Parameter | Description |
 |-----------|-------------|
-| `callback` | Callback function that receives errors the SDK cannot deliver as a rejection — failures that surface after a call has returned, or inside a pipeline the SDK drives itself |
+| `callback` | Callback function that receives errors the SDK cannot deliver as a rejection — failures that surface after a call has returned (for example `processTTS()` and `processTTSTF()` failures). LLM failures are not sent here; they arrive as `error` chunks from `processLLM()` |
 
 **Returns:** Function to remove the error handler
 
@@ -2088,9 +1996,8 @@ The handler receives:
 
 | Error | Raised by |
 |-------|-----------|
-| `LLMError` | The deprecated `processChat()` pipeline — the `/llm/v2/` request or its SSE stream failed |
-| `TTSError` | `processTTS()` (the call then resolves `undefined`); `processStreamingTTS()` — a streaming connection that will not open (resolves `undefined`) and every mid-stream failure, which is also thrown from the iteration |
-| `STFError` | `code: 'server_rejected'` — the server refused an STF turn (`processSTF()` still resolves); `code: 'channel_closed'` — `processTTSTF()` (or the deprecated chat methods that speak through it) could not send its request |
+| `TTSError` | `processTTS()` (the call then resolves `undefined`; a resampling failure on a streamable voice arrives as a plain `Error` instead); `processStreamingTTS()` — a streaming connection that will not open (resolves `undefined`) and every mid-stream failure, which is also thrown from the iteration |
+| `STFError` | `code: 'server_rejected'` — the server refused an STF turn (`processSTF()` still resolves); `code: 'channel_closed'` — `processTTSTF()` could not send its request |
 | `ApiError` / `Error` | The heartbeat of a non-WebRTC session failed; the session is closed afterwards |
 
 Errors that reject a call — `stopProcessSTT()`, `transcribeAudio()`, `processSTF()` (other than the two codes above), `TTSNotStreamableError` — are not duplicated into the handler. STT failures never reach it: `stopProcessSTT()` rejects, and a `startRealtimeSTT()` cycle throws from its `for await` loop. `processLLM()` never uses it: its failures are yielded as `error` chunks.
@@ -2126,7 +2033,7 @@ await session.logSessionEvent();
 function stopSession();
 ```
 
-Closes the session and ends the AI avatar conversation immediately. If successfully closed, `true` will be sent to the `onClose` callback.
+Closes the session and ends the AI avatar conversation immediately. On a WebRTC session, `onClose` callbacks receive `true`, unless the session had already closed: if the server, the network, or a connection timeout closed it first, they received `false` then and are not called again. `stopSession()` releases the connection either way.
 
 ## ChatState
 
@@ -2144,9 +2051,9 @@ These values represent the conversation state.
 
 | State | Description |
 |-------|-------------|
-| `RECORDING` | The user is inputting voice for a voice chat. |
+| `RECORDING` | An STT recording (`startProcessSTT()`) or a `startRealtimeSTT()` cycle is open. |
 | `LLM` | The LLM is generating a response to the user's message. |
-| `ANALYZING` | The response generated by the LLM is being processed for the AI avatar to speak. |
+| `ANALYZING` | A `processSTF()` or `processTTSTF()` turn has been sent and the avatar has not started speaking yet. |
 | `SPEAKING` | The AI avatar is speaking. |
 | `TTS` | `processTTS()` is generating audio from text, or a `processStreamingTTS()` stream is still open — the state is held until that stream is drained, cancelled, or fails. |
 
@@ -2186,7 +2093,7 @@ class ChatTool<TArg = any, TResult extends object = object> {
 | `description` | Yes | A description of the ChatTool's purpose and functionality. Since the LLM refers to this information to understand how and when to use the Client tool, it should be written clearly. |
 | `parameters` | Yes | The parameters required to call this ChatTool, defined in JSON Schema format. |
 | `call` | Yes | Defines the actual operation. You can implement the necessary logic—such as connecting to external APIs—and return the result as an Object. |
-| `executeOnly` | No | Set to true if the LLM does not need to provide a response after the ChatTool is executed. In some special cases (e.g., when multiple tools are requested simultaneously), this setting may be ignored. Default: `false` |
+| `executeOnly` | No | Set to true if the LLM does not need to provide a response after the ChatTool is executed. In some special cases (e.g., when multiple tools are requested simultaneously), this setting may be ignored. On an [interactive agent](#interactive-agent) session the agent decides per call and its `execute_only` value overrides this setting. Default: `false` |
 
 ### Example: Using a Client tool
 
@@ -2397,7 +2304,7 @@ class LLMError extends Error {
 | Property | Description |
 |----------|-------------|
 | `underlyingError` | The underlying error (`ApiError` or `LLMStreamingResponseError`). For a transport-level failure the wrapped `ApiError` status is `0`, since it carries no HTTP status |
-| `code` | The LLM protocol error code, or the connection reason (an open string) when the transport failed. `undefined` only when `underlyingError` is an `LLMStreamingResponseError`, which today arises solely from the 10-round tool follow-up cap |
+| `code` | The LLM protocol error code, or the connection reason (an open string) when the transport failed. `undefined` only when `underlyingError` is an `LLMStreamingResponseError`: from `processLLM()` that is the 10-round tool follow-up cap |
 
 Match `code` against the exported `LLM_ERROR_CODE` table:
 
@@ -2411,9 +2318,8 @@ Match `code` against the exported `LLM_ERROR_CODE` table:
 When the streaming connection cannot be opened, or drops mid-turn, its reason
 (`ws_closed`, `ws_disposed`, or the server's pre-accept reason such as
 `ws_session_not_ready` / `ws_session_not_found`) is forwarded into `code`
-unchanged. A top-level transport `error` (e.g. `unknown_type` from a server that
-predates this transport) forwards its code the same way. Both are open strings —
-log the ones you do not handle.
+unchanged. A top-level transport `error` forwards its code the same way. Both are open
+strings — log the ones you do not handle.
 
 **Treat `code` as an open string** — the server relays provider codes verbatim and adds new ones without a version bump. Match the values you handle and fall through on the rest.
 
@@ -2452,7 +2358,7 @@ Match `code` against the exported `STT_ERROR_CODE` table:
 | Member | Value | Raised by | Meaning |
 |--------|-------|-----------|---------|
 | `CANCELLED` | `cancelled` | server | The stream was cancelled server-side. A client-requested stop, **not a failure** |
-| `CHUNK_TOO_LARGE` | `chunk_too_large` | SDK | A base64 payload exceeded the server cap. On a stream, one chunk did — the SDK's own chunk is ~1/120th of the cap, so this signals a capture configuration the stream was not opened for — and it is thrown from the `startRealtimeSTT()` loop. On a whole-utterance request the entire clip exceeded 5 MiB, and it **rejects** `stopProcessSTT()` / `transcribeAudio*()` before anything is sent |
+| `CHUNK_TOO_LARGE` | `chunk_too_large` | SDK | A base64 payload exceeded the server cap. On a stream, one chunk did — the SDK's own chunk is ~1/120th of the cap, so this signals a capture configuration the stream was not opened for — and it is thrown from the `startRealtimeSTT()` loop. On a whole-utterance request the entire clip exceeded 5 MiB as base64 (about 3.75 MiB of raw audio), and it **rejects** `stopProcessSTT()` / `transcribeAudio*()` before anything is sent |
 | `TERMINAL_TIMEOUT` | `terminal_timeout` | SDK | No result arrived within 30s of stopping the stream (stream) or of the request (whole utterance) |
 | `START_TIMEOUT` | `start_timeout` | SDK | The server did not acknowledge the stream start within 15 s; the `startRealtimeSTT()` loop throws, the microphone is released, and a cancel is sent so a late acceptance cannot leave the stream running server-side |
 | `MODE_UNSUPPORTED` | `mode_unsupported` | SDK / server | `startProcessSTT()` on a `STREAMING` session and `startRealtimeSTT()` on a `NON_STREAMING` session raise this before the mic opens; the server also sends it when the provider cannot stream |
@@ -2468,9 +2374,8 @@ Match `code` against the exported `STT_ERROR_CODE` table:
 | `RATE_LIMITED` | `ws_rate_limited` | server | Too many frames on the connection |
 
 A transport fault that aborts a stream forwards its reason into `code` unchanged.
-A top-level transport `error` on a whole-utterance request (e.g. `unknown_type`
-from a server that predates this transport) forwards its code the same way. Both
-are open strings — log the ones you do not handle.
+A top-level transport `error` on a whole-utterance request forwards its code the
+same way. Both are open strings — log the ones you do not handle.
 
 **Treat `code` as an open string** — the server forwards the speech provider's
 own codes verbatim, and new protocol codes are added without a version bump.
@@ -2530,7 +2435,7 @@ try {
 
 ## TTSError
 
-An error that occurs during the TTS (Text-to-Speech) process, which wraps `ApiError` and `TTSDecodeError`. Passed to the error handler when `processTTS()` fails, and thrown from a `processStreamingTTS()` stream. A protocol failure's code is forwarded on `.code`.
+An error that occurs during the TTS (Text-to-Speech) process, which wraps `ApiError`. Passed to the error handler when `processTTS()` fails, and thrown from a `processStreamingTTS()` stream. A protocol failure's code is forwarded on `.code`.
 
 ```typescript
 class TTSError extends Error {
@@ -2541,8 +2446,8 @@ class TTSError extends Error {
 
 | Property | Description |
 |----------|-------------|
-| `underlyingError` | The underlying error (`ApiError` or `TTSDecodeError`). For a transport-level failure the wrapped `ApiError` status is `0`, since it carries no HTTP status |
-| `code` | The TTS protocol error code, the server's code string from a `POST /tts/` failure, or the connection reason (an open string) when the transport failed. `undefined` only when `underlyingError` is a `TTSDecodeError` |
+| `underlyingError` | The underlying error. TTS calls wrap an `ApiError`; the type still names `TTSDecodeError` for compatibility. The wrapped `ApiError` status is always `0`, since it carries no HTTP status |
+| `code` | The TTS protocol error code, or the connection reason (an open string) when the transport failed |
 
 Match `code` against the exported `TTS_ERROR_CODE` table:
 
@@ -2551,16 +2456,14 @@ Match `code` against the exported `TTS_ERROR_CODE` table:
 | `CANCELLED` | `cancelled` | The request was aborted by a cancel (barge-in). A client-requested stop, **not a failure** |
 | `BUSY` | `tts_busy` | Past the per-connection in-flight TTS cap |
 | `RATE_LIMITED` | `ws_rate_limited` | Too many requests on the connection |
-| `IDLE_TIMEOUT` | `tts_idle_timeout` | SDK-raised: no chunk or terminal frame arrived within the idle window |
 
 When the streaming connection cannot be opened, or drops mid-request, its reason
 (`ws_closed`, `ws_disposed`, or the server's pre-accept reason such as
 `ws_session_not_ready` / `ws_session_not_found`) is forwarded into `code`
-unchanged. A top-level transport `error` (e.g. `unknown_type` from a server that
-predates this transport) forwards its code the same way. Both are open strings —
-log the ones you do not handle.
+unchanged. A top-level transport `error` forwards its code the same way. Both are open
+strings — log the ones you do not handle.
 
-**Treat `code` as an open string** — new protocol codes are added without a version bump. Match the values you handle and fall through on the rest. A one-shot `processTTS()` failure on the `POST /tts/` path carries the server's `ApiError`: `.code` is its code string and `underlyingError.errorCode` is the HTTP status, whereas every transport failure has `errorCode === 0`. Only a `TTSDecodeError` leaves `code` `undefined`.
+**Treat `code` as an open string** — new protocol codes are added without a version bump. Match the values you handle and fall through on the rest. `underlyingError.errorCode` (after narrowing to `ApiError`) is `0` for every `TTSError`; other failures, such as a resampling error, reach the error handler as a plain `Error`.
 
 **Example error handling:**
 
@@ -2568,9 +2471,7 @@ log the ones you do not handle.
 session.setErrorHandler((error) => {
   if (error instanceof TTSError) {
     if (error.underlyingError instanceof ApiError) {
-      console.error("TTS API error:", error.underlyingError.detail);
-    } else if (error.underlyingError instanceof TTSDecodeError) {
-      console.error("TTS decode error:", error.underlyingError.description);
+      console.error(`TTS failed (code=${error.code}):`, error.underlyingError.detail);
     }
   }
 });
@@ -2578,7 +2479,7 @@ session.setErrorHandler((error) => {
 
 ## TTSDecodeError
 
-An error that occurs when decoding Base64 audio data from the TTS API fails.
+An error that occurs when decoding Base64 audio data fails. `processTTS()` and `processStreamingTTS()` no longer produce it; the class is kept for compatibility.
 
 ```typescript
 class TTSDecodeError extends Error {
@@ -2604,7 +2505,7 @@ class TTSNotStreamableError extends Error {
 |----------|-------------|
 | `ttsType` | Name of the TTS type that rejected the request, when the session row carried one. Absent when the row has no TTS type or could not be read |
 
-Every unconfirmed state raises it: `false`, `null`, an absent field, a session created without TTS, and a row the SDK could not read. The documented recovery is `processTTS()`, which needs no streaming support. See [Only a streamable voice may stream](#only-a-streamable-voice-may-stream).
+Every unconfirmed state raises it: `false`, `null`, an absent field, a session created without TTS, and a row the SDK could not read. It is usually a setup error: create the session with a `tts_type` whose `streamable` is `true` (see [Get TTS list](#get-tts-list)) or from a session template whose `tts_type.streamable` is `true`. If the session could not be read, a later call may succeed. See [Only a streamable voice may stream](#only-a-streamable-voice-may-stream).
 
 ## STFError
 
@@ -2738,7 +2639,6 @@ first turn. Call `dispose()` when you are done so that connection is released.
 
 ```typescript
 interface LlmProcessorConfig {
-  apiServer: string;
   sessionId: string;
   clientTools: Array<ChatTool>;
   callbacks: LlmProcessorCallbacks;
@@ -2749,7 +2649,6 @@ interface LlmProcessorConfig {
 
 | Property | Description |
 |----------|-------------|
-| `apiServer` | Perso API server URL |
 | `sessionId` | Session ID for the LLM conversation |
 | `clientTools` | Default client tools available for LLM tool calling |
 | `callbacks` | Callback functions for side effects |
@@ -2760,18 +2659,12 @@ interface LlmProcessorConfig {
 ```typescript
 interface LlmProcessorCallbacks {
   onChatStateChange: (add: ChatState | null, remove: ChatState | null) => void;
-  onError: (error: Error) => void;
-  onChatLog: (message: string, isUser: boolean) => void;
-  onTTSTF: (message: string) => void;
 }
 ```
 
 | Callback | Description |
 |----------|-------------|
 | `onChatStateChange` | Called when chat state should be added or removed |
-| `onError` | Declared for `Session` wiring; not invoked by `LlmProcessor` today — errors are yielded as `error` chunks, so consume those instead |
-| `onChatLog` | Declared for `Session` wiring; not invoked by `LlmProcessor` today — `processLLM()` does not write to the chat log |
-| `onTTSTF` | Declared for `Session` wiring; not invoked by `LlmProcessor` today — trigger speech yourself from the `finish: true` chunk |
 
 ### Stream LLM responses
 
@@ -2793,14 +2686,10 @@ Streams LLM responses with full tool execution support. Tool calls are executed 
 import { LlmProcessor, ChatTool, ChatState } from 'perso-interactive-sdk-web/client';
 
 const processor = new LlmProcessor({
-  apiServer: "https://platform.perso.ai",
   sessionId: "your-session-id",
   clientTools: [weatherTool],
   callbacks: {
     onChatStateChange: (add, remove) => { /* update UI state */ },
-    onError: (error) => { console.error(error); },
-    onChatLog: (message, isUser) => { /* update chat UI */ },
-    onTTSTF: (message) => { /* trigger avatar speech */ },
   }
 });
 
@@ -2977,3 +2866,192 @@ const TTS_TARGET_SAMPLE_RATE: number; // 16000
 
 The target sample rate (16000 Hz) used by the TTS system. Use this constant when resampling audio for TTS compatibility.
 
+## Migration guides
+
+The upgrades below require code changes. Upgrades not listed need none.
+
+### Migrating from 1.8.x
+
+2.0.0 removes every interface deprecated in 1.x, including legacy voice chat mode (microphone audio sent to the server over WebRTC), and several that were unused or ignored. Two changes are most likely to hit existing code: `processChat()` is gone, and the replacement path behaves differently in the ways listed under the table; and `processSTF()`'s `format` argument is removed. The table also covers smaller changes to `SessionInfo` types and TTS.
+
+TypeScript reports every removed member at compile time. Plain JavaScript does not: a removed method fails only when it is called, with `TypeError: session.processChat is not a function`. If you load the SDK from a CDN, pin the major version (`perso-interactive-sdk-web@1`) until you have migrated, because `@latest` moves to 2.0.0 on release.
+
+| What you used | What to do |
+|---------------|------------|
+| `session.processChat(message)` | Removed. Run `processLLM()`, then speak the reply with `processTTS()` → `processSTF()`, or hand the final text to `processTTSTF()`. The behaviour differences are listed below the table |
+| `session.processCustomChat(message)` | Removed. Use `processTTSTF(message)`. Unlike `processCustomChat()`, it also adds the message to the chat log as an assistant entry; if your UI already shows that line, drop your own copy. Neither call adds the text to the LLM history |
+| `session.processTTSTF(message)` | Still available, but it no longer adds the text to the LLM history: later `processLLM()` turns and `getMessageHistory()` do not see it. In 1.8 it was part of the history `processChat()` sent. Put fixed lines such as a greeting in the prompt instead |
+| `createSession()` with the `enableVoiceChat` flag (legacy voice chat mode) | Removed; the old call now rejects with a `TypeError`. Use the object form `createSession({ sessionId, width, height, clientTools })` and capture speech with `startProcessSTT()` / `stopProcessSTT()` or `startRealtimeSTT()` (see [STT interaction modes](#stt-interaction-modes)). In 1.8 the SDK answered each utterance recorded between `startVoiceChat()` and `stopVoiceChat()` by running `processChat()` itself; 2.0.0 never answers for you. The closest substitute is press-to-talk with `startProcessSTT()` / `stopProcessSTT()`, answering the transcript with your own turn (Recipe 5 in the Pipelines guide on the documentation site). For hands-free conversation, use `startRealtimeSTT()` on a `STREAMING` STT type with end-of-turn detection (Recipe 6). `clientTools` is optional; a value that is not an array rejects with a `TypeError` |
+| `session.startVoiceChat()` / `session.stopVoiceChat()` | Removed. Use `startProcessSTT()` / `stopProcessSTT()` on a `NON_STREAMING` session or `startRealtimeSTT()` on a `STREAMING` session, and pass the transcript to your own turn (Recipe 5 in the Pipelines guide on the documentation site). `stopVoiceChat()` ran `processChat()` for you; that turn is now yours, with the differences listed under the table. `stopVoiceChat()` also turned on `ANALYZING` while the transcript was pending; `stopProcessSTT()` does not |
+| `session.getLocalStream()` | Removed with legacy voice chat mode, with no replacement. The SDK opens and closes the microphone itself while an STT call records; for a level meter or your own recording, call `getUserMedia()` yourself |
+| `session.setSttResultCallback()` | Removed. Take the transcript from `stopProcessSTT()`'s return value, or iterate `startRealtimeSTT()` |
+| `makeTTS()` / `MakeTTSOptions` | Removed. In the browser, use [`session.processTTS()`](#generate-tts-audio-from-text). It resolves a `Blob` (or `undefined`) instead of `{ audio: base64, locale, normalized_text }`, and a failure resolves `undefined` with a `TTSError` sent to `setErrorHandler()` instead of rejecting. Arguments map as `makeTTS({ text, locale, output_format })` → `session.processTTS(text, { locale, output_format })`. On a streamable voice only `pcm` / `pcm_24000` (or no `output_format`) is accepted and the result is WAV (see the `output_format` row below). The resolved `locale` and `normalized_text` are not available; for base64, read the `Blob` with `FileReader.readAsDataURL()`. There is no server-side replacement |
+| `session.processSTF(audio, format, message)` | The ignored `format` argument is removed: call `processSTF(audio, message)`. A three-argument call, `undefined` format included, now rejects with a `TypeError`. A two-argument `processSTF(audio, format)` call keeps working but sends the format string as the caption; drop the argument |
+| `AIHumanModelFile` | Removed. Use `ModelFile`; the shape is identical |
+| `session.sessionId` / `session.perso` and the other constructor properties | Private in TypeScript (still reachable from JavaScript, but unsupported). Use `getSessionId()` and the `Session` methods instead of the WebRTC controller |
+| `session.clientTools` | No longer stored on the session. Pass tools to `createSession()`, or per turn in `processLLM({ tools })` |
+| `PersoUtilServer.makeTTS()` / `makeSTT()` / `makeLLM()` | Removed, with no server-side replacement: the SDK no longer calls these REST endpoints. In the browser, use the `Session` methods (`processTTS()`, `transcribeAudio()`, `processLLM()`) |
+| `TTSResponse` | Removed with `makeTTS()`; no SDK call returns it |
+| `LlmProcessorCallbacks.onChatLog` / `onTTSTF` / `onError` | Removed; `LlmProcessor` never invoked them (errors arrive as `error` chunks from `processLLM()`). Drop them from the `callbacks` object |
+| `SessionInfo.prompt` / `SessionInfo.llm_type` | Typed `Prompt \| null` / `LLMType \| null`. They are `null` on a session driven by `interactive_agent_config`; add a null check where strict mode now asks for one |
+| `SessionInfo.tts_type` | Typed `TTSType \| null`. It is `null` on a session created without TTS; add a null check where strict mode now asks for one |
+| `onClose()` callbacks that clean up only when `manualClosed` is `true`, or code that waits for `onClose(true)` after `stopSession()` | `onClose` now runs once per session, with the reason the session first closed. If the server, the network or a connection timeout closed the session (`false`), a later `stopSession()` no longer calls it again with `true`, and `stopSession()` is no longer followed by an extra `false` call. Clean up on every call, and run what follows `stopSession()` right after calling it rather than in the callback. A guard that ignored a `false` arriving right after `stopSession()` can go (see [Callback for when the session is closed](#callback-for-when-the-session-is-closed)) |
+| `processTTS()` with `output_format` `'mp3*'`, `'wav*'` or `'pcm_44100'` on a streamable voice | Now fails with `TTSError` `code: 'bad_request'`. For WAV, omit `output_format` (24 kHz mono WAV). For MP3, create the session with a `tts_type` whose `streamable` is `false` (see [Get TTS list](#get-tts-list)) |
+| `processTTS()` with text over 4,000 characters | Now fails with `TTSError` `code: 'bad_request'` on every voice. Split the text into several calls |
+| `processStreamingTTS()` with text over 4,000 characters | The stream now fails with `code: 'bad_request'` from the server instead of a local `tts_stream_error`. Split the text into several calls |
+| `processTTS()` with no `output_format` on a streamable voice whose `tts_type.streamable` is not confirmed `true` (`null`, absent, or the session row could not be read) | Now fails with a `TTSError`: the SDK cannot tell that the voice streams and asks for MP3. Pick a `tts_type` whose `streamable` is `true`; if the row could not be read, the next call reads it again |
+| Many `processTTS()` calls at once on a voice that is not streamable | They now share the session's limit on concurrent TTS requests with `processStreamingTTS()`; calls over it fail with `code: 'tts_busy'`. Await one call before the next. `clearBuffer()` releases requests that never finish, but it is a barge-in: it also stops the avatar's speech and every other TTS request in flight (see [Stop AI avatar speaking](#stop-ai-avatar-speaking)) |
+| `TTSError.underlyingError.errorCode` from `processTTS()` | Now `0` for every failure (it could be an HTTP status before). Branch on `error.code` |
+| `TTS_ERROR_CODE.IDLE_TIMEOUT` (`tts_idle_timeout`) | No longer raised by `processTTS()` or `processStreamingTTS()` (the member is removed in 2.0.0): a long synthesis is not cut off after 30 s. Drop the branch. For an app-level limit on a stream, call `stream.cancel()` when your own timer fires; the stream ends quietly. For `processTTS()` the only lever is `clearBuffer()`, which resolves the pending call `undefined` but also stops the avatar's speech and every other TTS request in flight (see [Stop AI avatar speaking](#stop-ai-avatar-speaking)) |
+
+What changes for `processChat()` callers:
+
+- **Chat log**: only `processTTSTF()` writes to it, and only the reply. Keep the user's message (and, on the `processTTS()` path, the reply) in your own UI state.
+- **LLM history**: `processLLM()` remembers only its own turns. Text spoken with `processTTSTF()`, such as a greeting, is no longer part of what the LLM sees. Put fixed lines in the prompt instead. In 1.8 `processChat()` kept a separate history that `getMessageHistory()` did not return and `processLLM()` did not see; now your `processLLM()` turns are that history, so `getMessageHistory()` lists them and every `processLLM()` call shares the same context.
+- **Errors**: LLM failures arrive as `error` chunks from `processLLM()`, not through `setErrorHandler()`. `processChat()` never rejected; `processSTF()` does (`STFError`, and an `Error` on a session created without WebRTC), so wrap the turn in `try/catch`.
+- **Empty input**: `processChat('')` did nothing. `processLLM({ message: '' })` throws, and whitespace is sent as is, so trim and check the input first.
+- **Chat states**: `processChat()` kept `LLM` and then `ANALYZING` on for the whole turn. The new path adds a `TTS` state and leaves the set empty between steps (`LLM`, empty, `TTS`, empty, `ANALYZING`, `SPEAKING`), and `stopProcessSTT()`, unlike `stopVoiceChat()`, does not turn on `ANALYZING` while the transcript is pending. A UI that re-enables input when the set is empty should track its own "turn in progress" flag instead.
+- **Cancel**: `clearBuffer()` does not stop `processLLM()`, which keeps generating and still adds the unheard reply to the LLM history. Pass a `signal` and abort it as well. Create a new `AbortController` for every turn: an already-aborted signal makes every later `processLLM()` call end at once with no chunks.
+- **Early speech**: `processChat()` started speaking while the reply was still streaming. For the same early start, collect the growing `message`, speak each finished sentence with `processTTS()` → `processSTF()`, and pass the same `signal` (Recipe 1 in the Pipelines guide on the documentation site). Do not speak each `chunks` entry: they are raw stream fragments, and `processTTS()` adds a period to text that does not end with `.`, `?` or `!`, so the avatar would pause after every fragment. Do not hand them to `processTTSTF()` either: each call adds its own chat-log entry and is spoken as a separate utterance.
+- **Echo**: dropping utterances that echo the avatar covers only speech sent with `processTTSTF()`, and only under end-of-turn detection (see [Realtime STT event stream](#realtime-stt-event-stream)). On the `processTTS()` → `processSTF()` path, rely on the browser's echo cancellation or headphones.
+- **Client tools**: a tool that throws now sends `{ error: <message> }` to the LLM instead of `{ result: 'error!' }`, and a turn whose 10th tool round still needs a follow-up LLM call ends with an `LLMError` `error` chunk instead of a reply.
+
+**Before / after — `processChat()`:**
+
+```typescript
+// 1.8.x
+session.processChat('Hello!');
+
+// 2.0.0 — one AbortController per turn; the stop button aborts the current one
+// together with clearBuffer()
+let turn: AbortController | null = null;
+
+async function chat(text: string) {
+  const message = text.trim();
+  if (message.length === 0) return; // processLLM() throws on ''
+  turn?.abort(); // a new turn replaces the one in flight
+  const current = new AbortController();
+  turn = current;
+  try {
+    let reply = '';
+    for await (const chunk of session.processLLM({ message, signal: current.signal })) {
+      if (chunk.type === 'error') throw chunk.error; // no longer reported to setErrorHandler()
+      if (chunk.type === 'message' && chunk.finish) reply = chunk.message;
+    }
+    if (reply && !current.signal.aborted) {
+      const audio = await session.processTTS(reply); // TTS failures go to setErrorHandler()
+      if (audio) await session.processSTF(audio, reply); // rejects on STF failure
+    }
+  } catch (error) {
+    console.error('Chat turn failed:', error);
+  }
+}
+
+stopButton.onclick = () => {
+  turn?.abort();
+  void session.clearBuffer();
+};
+```
+
+**Before / after — MP3 or WAV on a streamable voice:**
+
+```typescript
+// 1.8.x
+const mp3 = await session.processTTS(text, { output_format: 'mp3' });
+const wav = await session.processTTS(text, { output_format: 'wav_24000' });
+
+// 2.0.0
+const wav = await session.processTTS(text); // 24 kHz mono WAV on a streamable voice
+// MP3: create the session with a non-streamable tts_type, then
+const mp3 = await session.processTTS(text); // MP3 is the default there
+```
+
+**Before / after — `onClose`:**
+
+```typescript
+// 1.8.x
+session.onClose((manualClosed) => {
+  if (manualClosed) resetUi(); // a stopSession() after a server-side close still got here
+  else showDisconnected();
+});
+await new Promise<void>((resolve) => {
+  session.onClose((manualClosed) => manualClosed && resolve());
+  session.stopSession();
+});
+
+// 2.0.0 — one call per session
+session.onClose((manualClosed) => {
+  if (!manualClosed) showDisconnected(); // server, network or connection timeout
+  resetUi(); // on every call
+});
+session.stopSession(); // continue here: waiting for onClose(true) hangs if the session already closed
+```
+
+### Migrating from 1.7.x
+
+Streaming STT moved to a dedicated `startRealtimeSTT()` API and the `realtime_stt.*`
+server namespace (server 2026.09.06+). The subscribe API is gone.
+
+| What you used | What to do |
+|---------------|------------|
+| `startProcessSTT()` / `stopProcessSTT()` on a `STREAMING` session | Use `startRealtimeSTT()`; `startProcessSTT()` now rejects a `STREAMING` session with `STTError` `code: 'mode_unsupported'` before the mic opens |
+| `subscribeSttPartials(cb)` / `subscribeSttUtterances(cb)` | Removed. Read `partial` / `utterance` events from the `startRealtimeSTT()` loop — no pre-registration needed |
+| `setSttResultCallback((text, meta) => ...)` | `meta` (`SttResultMeta`) removed. The callback is now `(text: string) => void` and serves only the legacy `startVoiceChat()` DataChannel path — transcripts come from `stopProcessSTT()` or the `startRealtimeSTT()` loop. `setSttResultCallback()` and `startVoiceChat()` were both removed in 2.0.0 |
+| `SttUtterance.locale` | Renamed to `SttUtterance.language` (e.g. `'ko'`; `''` when unknown). TTS `locale` (e.g. `'ko-KR'`) is unchanged |
+| `stopProcessSTT(language)` on a `STREAMING` session | No streaming path any more. `startProcessSTT({ language })` is now the `language` default for `stopProcessSTT()` |
+| `startProcessSTT({ timeout })` on a `STREAMING` session | Streaming sessions have no timeout option. Call `stt.stop()` for an app-level limit (e.g. `AbortSignal.timeout`); the server enforces `stream_max_duration` (600 s / 3600 s with EOT) and `stream_idle_timeout` (30 s) |
+| `clearBuffer()` to cancel an in-flight streaming STT stream | `clearBuffer()` no longer cancels a `startRealtimeSTT()` cycle — the cycle keeps recording. End it with `stt.stop()` |
+| Streaming STT failures reaching `setErrorHandler` | Failures throw from the `startRealtimeSTT()` loop; `setErrorHandler` does not see them |
+| `STTError.code === 'realtime_stt_busy'` / `'bad_request'` / `'stt_api_error'` | New codes in 1.8.0 — add handling or fall through to your default `error.code` branch |
+
+**Server requirement:** streaming STT in 1.8.0 requires server 2026.09.06 or later
+(the `realtime_stt.*` frame namespace).
+
+**Before / after — streaming STT:**
+
+```typescript
+// 1.7.x
+session.subscribeSttPartials((p) => showInterim(p.text));
+session.subscribeSttUtterances((u) => reply(u.text)); // u.locale was the language
+await session.startProcessSTT({ language: 'ko' });
+// (when done)
+await session.stopProcessSTT();
+
+// 1.8.0
+const stt = session.startRealtimeSTT({ language: 'ko' });
+stopButton.onclick = () => stt.stop(); // only stop() (or break) ends the cycle
+try {
+  for await (const event of stt) {
+    if (event.type === 'partial') showInterim(event.text);
+    if (event.type === 'utterance') reply(event.text); // event.language, not .locale
+  }
+} catch (error) {
+  if (error instanceof STTError) console.error('STT failed:', error.code);
+  else console.error('Mic error:', error);
+}
+```
+
+### Migrating from 1.6.x
+
+Client-side audio now reaches the avatar one way — streamed.
+
+| What you used | What to do |
+|---------------|------------|
+| `processChat` / `processTTSTF` / `processCustomChat` | Behavior unchanged through 1.8.x. `processChat` and `processCustomChat` are deprecated as of 1.7.0 and removed in 2.0.0 — prefer `processLLM()` → `processTTS()` → `processSTF()`, or `processTTSTF()`. |
+| `processSTF` return value (`file_ref`) | Now returns `Promise<void>`. Drop any use of the return value. |
+| `processSTF` `format` argument | Still accepted but ignored — the container is detected from the audio bytes. Removed in 2.0.0. |
+| `session.perso.stf()` / `.sendFile()` | Removed. Use `processSTF`. |
+| `processTTS()` `output_format` option type | Narrowed from `string` to the `TTSOutputFormat` union. Runtime behavior is unchanged, but a `string`-typed variable now needs narrowing (e.g. `as TTSOutputFormat`). |
+| `processTTS()` on a streamable voice | Now returns a 24 kHz mono `audio/wav` Blob for `pcm`/`pcm_24000` (or no `output_format`). `resample: true`, mp3/wav, and non-streamable voices are unchanged. |
+| Input size limits | STT audio > 5 MiB, TTS text > 4,000 characters (from 2.0.0 the server rejects it instead; see Migrating from 1.8.x), or LLM `messages`/`tools` > 512 / 64 KiB now fail locally as the matching error. |
+
+```typescript
+// 1.6.x
+const fileRef = await session.processSTF(blob, 'wav', text);
+
+// 1.7.x – 1.8.x: drop the return value
+await session.processSTF(blob, undefined, text);
+
+// 2.0.0: drop the format argument too (the three-argument call above now throws)
+await session.processSTF(blob, text);
+```

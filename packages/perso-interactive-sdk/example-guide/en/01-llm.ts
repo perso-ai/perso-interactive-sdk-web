@@ -4,21 +4,15 @@
  * ============================================================================
  *
  * LLM sends a user's text message to the AI and receives the AI's response.
- * There are two ways to use it:
- *
- * 1. processLLM()   — Recommended. Streams the response chunk by chunk and leaves
- *                     TTS / avatar playback under your control
- * 2. processChat()  — Legacy (DEPRECATED). One call that also speaks the response
- *                     through the avatar; kept for existing callers only
+ * processLLM() streams the response chunk by chunk and leaves TTS / avatar
+ * playback under your control.
  */
 
 import {
 	createSession,
-	ChatState,
 	LLMError,
 	type ChatTool,
 	type Session,
-	type Chat,
 	type LLMStreamChunk
 } from 'perso-interactive-sdk-web/client';
 
@@ -28,13 +22,12 @@ import {
 
 /**
  * Creates a session.
- * The sessionId must be issued from the server. (To protect the API Key)
+ * The sessionId must be issued from the server. (To protect the API key)
  *
- * @param apiServerUrl - Perso API server URL (e.g., 'https://platform.perso.ai')
- * @param sessionId    - Session ID issued from the server
+ * @param sessionId - Session ID issued from the server
  * @returns The created Session object
  */
-async function initSession(apiServerUrl: string, sessionId: string): Promise<Session> {
+async function initSession(sessionId: string): Promise<Session> {
 	// Avatar video width/height resolution (based on server rendering)
 	const chatbotWidth = 1080;
 	const chatbotHeight = 1920;
@@ -42,19 +35,18 @@ async function initSession(apiServerUrl: string, sessionId: string): Promise<Ses
 	// clientTools: List of custom functions that the LLM can invoke (empty array in this example)
 	const clientTools: ChatTool[] = [];
 
-	const session = await createSession(
-		apiServerUrl,
+	const session = await createSession({
 		sessionId,
-		chatbotWidth,
-		chatbotHeight,
+		width: chatbotWidth,
+		height: chatbotHeight,
 		clientTools
-	);
+	});
 
 	return session;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Method 1: processLLM() — Streaming Mode (Recommended)
+// processLLM() — Streaming Mode (Recommended)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -158,14 +150,13 @@ async function example_processLLM(session: Session) {
 
 	// Use fullResponse freely — pass it to TTS, display on screen, etc.
 	// e.g., session.processTTS(fullResponse)  → Convert to speech
-	// e.g., session.processSTF(audioBlob, undefined, fullResponse)  → Avatar lip-sync
-	//       (the 2nd argument is a legacy format hint and is ignored — pass undefined)
+	// e.g., session.processSTF(audioBlob, fullResponse)  → Avatar lip-sync
 
 	return fullResponse;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Method 1-1: processLLM() — Cancel midway with AbortController
+// processLLM() — Cancel midway with AbortController
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -181,8 +172,7 @@ async function example_processLLM(session: Session) {
  *     truncated assistant text
  *
  * Note: session.clearBuffer() does NOT cancel a processLLM() stream you are
- * driving yourself — it only cancels the legacy processChat() job. Use the
- * AbortSignal.
+ * driving yourself. Use the AbortSignal.
  */
 async function example_processLLM_withCancel(session: Session) {
 	const controller = new AbortController();
@@ -211,74 +201,6 @@ async function example_processLLM_withCancel(session: Session) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Method 2: processChat() — Legacy Simple Mode (DEPRECATED)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * @deprecated processChat() is deprecated. Use processLLM() -> processTTS() ->
- * processSTF() instead (Method 1). processChat() predates the step-controlled
- * pipeline and exposes nothing between the steps: the LLM response cannot be
- * read before it is spoken, your own audio cannot be substituted, and playback
- * cannot start on the first TTS chunk. Its behavior is unchanged for existing
- * callers, and this example is kept for them.
- *
- * A single call automatically handles the following:
- *   1. Sends the user message to the LLM
- *   2. Adds the AI response to the chat log
- *   3. Makes the avatar speak the AI response as voice
- *
- * Results are received via subscribeChatLog / subscribeChatStates callbacks.
- */
-async function example_processChat(session: Session) {
-	// ── 1) Event Subscription: Detect AI state changes ──────────────────
-
-	// ChatState indicates what the AI is currently doing.
-	// Empty Set = idle state (Available), having values means processing
-	const unsubscribeChatStates = session.subscribeChatStates((states: Set<ChatState>) => {
-		if (states.size === 0) {
-			console.log('Status: Idle (ready for input)');
-		}
-		if (states.has(ChatState.LLM)) {
-			console.log('Status: AI is generating a response...');
-		}
-		if (states.has(ChatState.ANALYZING)) {
-			console.log('Status: Generating speech...');
-		}
-		if (states.has(ChatState.SPEAKING)) {
-			console.log('Status: Avatar is speaking...');
-		}
-	});
-
-	// ── 2) Event Subscription: Detect chat log (conversation history) ───
-
-	// The entire chat log is passed whenever a new message is added.
-	// The most recent message is at the first index (index 0).
-	const unsubscribeChatLog = session.subscribeChatLog((chatLog: Array<Chat>) => {
-		const latestMessage = chatLog[0];
-		if (latestMessage.isUser) {
-			console.log(`[Me] ${latestMessage.text}`);
-		} else {
-			console.log(`[AI] ${latestMessage.text}`);
-		}
-	});
-
-	// ── 3) Send Message ─────────────────────────────────────────────────
-
-	// Calling processChat() (deprecated) automatically:
-	// - Adds the user message to the chat log
-	// - Calls the LLM API (ChatState.LLM activated)
-	// - Adds the AI response to the chat log
-	// - Makes the avatar read the AI response aloud (ChatState.ANALYZING → ChatState.SPEAKING)
-	session.processChat('Hello, how is the weather today?');
-
-	// ── 4) Cleanup: Unsubscribe when you no longer need events ──────────
-
-	// Call when the component unmounts or is no longer needed.
-	// unsubscribeChatStates();
-	// unsubscribeChatLog();
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Bonus: Check Conversation History
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -287,9 +209,8 @@ async function example_processChat(session: Session) {
  * as context: the user messages, assistant replies, tool calls and tool results
  * of every COMPLETED processLLM() turn (an aborted turn is not recorded).
  *
- * It reflects processLLM() turns only. Messages handled by the legacy
- * processChat() or by processTTSTF() go to a separate, internal history: they
- * are neither visible here nor used as context for processLLM().
+ * It reflects processLLM() turns only. Messages spoken with processTTSTF() are
+ * neither visible here nor used as context for processLLM().
  */
 function example_messageHistory(session: Session) {
 	const history = session.getMessageHistory();
@@ -309,6 +230,5 @@ export {
 	initSession,
 	example_processLLM,
 	example_processLLM_withCancel,
-	example_processChat,
 	example_messageHistory
 };

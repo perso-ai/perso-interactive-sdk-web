@@ -11,6 +11,7 @@ export default defineConfig({
 		'WebRTC-based real-time interactive AI avatar SDK for the web — LLM chat, TTS/STT, and client-side tool calling.',
 	lang: 'en-US',
 	base,
+	head: [['link', { rel: 'icon', type: 'image/png', href: `${base}logo-mark.png` }]],
 	lastUpdated: true,
 	cleanUrls: true,
 	srcExclude: ['**/api-docs.md'],
@@ -18,6 +19,7 @@ export default defineConfig({
 		lineNumbers: true,
 	},
 	themeConfig: {
+		logo: '/logo-mark.png',
 		outline: [2, 3],
 		search: {
 			provider: 'local',

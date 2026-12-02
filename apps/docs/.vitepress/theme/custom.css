@@ -1,0 +1,75 @@
+/*
+ * Perso brand tone on top of the default theme, modeled after unocss.dev:
+ * gradient hero name, blurred gradient glow behind the hero image, neutral code blocks.
+ * Variable reference: https://github.com/vuejs/vitepress/blob/main/src/client/theme-default/styles/vars.css
+ */
+
+:root {
+	--perso-blue: #276dfe;
+	--perso-purple: #ac57fe;
+	--perso-pink: #f086b7;
+
+	--vp-c-brand-1: #6a4ff0;
+	--vp-c-brand-2: #7c5cfc;
+	--vp-c-brand-3: #8e6bff;
+	--vp-c-brand-soft: rgb(124 92 252 / 0.14);
+
+	/* Darker pink keeps the large hero title at >= 3:1 on the light background */
+	--perso-title-end: #d0559a;
+
+	/* White button text needs >= 4.5:1 in both modes, so buttons use a fixed darker purple */
+	--vp-button-brand-border: transparent;
+	--vp-button-brand-bg: #6a4ff0;
+	--vp-button-brand-hover-border: transparent;
+	--vp-button-brand-hover-bg: #5b3fe0;
+	--vp-button-brand-active-border: transparent;
+	--vp-button-brand-active-bg: #5a3fd9;
+
+	--vp-code-block-bg: rgb(125 125 125 / 0.04);
+
+	--vp-home-hero-name-color: transparent;
+	--vp-home-hero-name-background: -webkit-linear-gradient(
+		120deg,
+		var(--perso-blue) 10%,
+		var(--perso-purple) 55%,
+		var(--perso-title-end)
+	);
+	--vp-home-hero-image-background-image: linear-gradient(
+		-45deg,
+		var(--perso-blue) 30%,
+		var(--perso-pink)
+	);
+	--vp-home-hero-image-filter: blur(56px);
+}
+
+.dark {
+	--vp-c-brand-1: #a48bff;
+	--vp-c-brand-2: #8e6bff;
+	--vp-c-brand-3: #7c5cfc;
+	--vp-c-brand-soft: rgb(142 107 255 / 0.18);
+
+	--perso-title-end: var(--perso-pink);
+
+	--vp-code-block-bg: rgb(0 0 0 / 0.2);
+}
+
+@media (min-width: 640px) {
+	:root {
+		--vp-home-hero-image-filter: blur(80px);
+	}
+}
+
+@media (min-width: 960px) {
+	:root {
+		--vp-home-hero-image-filter: blur(120px);
+	}
+}
+
+.VPHero .image-bg {
+	opacity: 0.5;
+	transition: opacity 1s ease;
+}
+
+.VPHero .image-container:hover .image-bg {
+	opacity: 0.2;
+}

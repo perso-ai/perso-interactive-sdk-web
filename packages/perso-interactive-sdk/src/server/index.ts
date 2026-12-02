@@ -36,19 +36,18 @@ export {
 	getPrompts,
 	getDocuments,
 	getMcpServers,
+	getInteractiveAgentConfigs,
 	getTextNormalizations,
 	getTextNormalization,
 	getSessionTemplates,
 	getSessionTemplate,
 	getAllSettings,
-	makeTTS,
 	getSessionInfo
 } from '../shared/settings';
 export type {
 	ApiKeyOptions,
 	GetTextNormalizationOptions,
 	GetSessionTemplateOptions,
-	MakeTTSOptions,
 	GetSessionInfoOptions
 } from '../shared/settings';
 export { DEFAULT_API_SERVER } from '../shared/api-server';
@@ -66,12 +65,12 @@ export {
  */
 export type {
 	SessionTemplate,
+	InteractiveAgentConfig,
 	STTResponse,
 	Prompt,
 	LLMType,
 	TTSType,
 	TTSOutputFormat,
-	TTSResponse,
 	STTType,
 	STTMode,
 	ModelStyle,

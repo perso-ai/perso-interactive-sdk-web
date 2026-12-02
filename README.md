@@ -1,8 +1,9 @@
-![](/logo.png)
+<p align="center">
+  <img src="./apps/docs/public/readme-banner.svg" alt="Perso Interactive SDK" width="520" />
+</p>
 
 <div align="center">
-  <h1>Perso Interactive SDK</h1>
-  <p>Prototype and compare Perso Interactive integrations across SvelteKit, Next.js, Vanilla JS, and TypeScript demos.</p>
+  <p>Prototype and compare Perso Interactive integrations across the Next.js and TypeScript demos.</p>
 </div>
 
 <p align="center">
@@ -27,19 +28,13 @@
 
 ---
 
-> **API server:** Use `https://platform.perso.ai` as the Perso Interactive API server URL.
->
-> Legacy `https://live-api.perso.ai` remains backward-compatible.
-
 # Perso Interactive SDK
 
 Provides Perso Interactive Web SDK and demo apps.
 
 ### **Demo App Spec**
 
-- Sveltekit
 - Next.js (React)
-- VanillaJS
 - Typescript
 
 ## Installation
@@ -96,17 +91,9 @@ import { createSessionId, getIntroMessage } from 'perso-interactive-sdk-web/serv
     ```
 
 4.  Start any demo with the dedicated script (each command runs from the repo root):
-    - SvelteKit app:
-      ```bash
-        pnpm svelte
-      ```
     - Next.js app:
       ```bash
         pnpm nextjs
-      ```
-    - Vanilla app:
-      ```bash
-        pnpm vanilla
       ```
     - TypeScript app:
       ```bash
@@ -114,14 +101,6 @@ import { createSessionId, getIntroMessage } from 'perso-interactive-sdk-web/serv
       ```
 
 ## Sample app guide
-
-- **apps/svelte (`@perso-interactive-sdk-web/app-svelte`)**  
-  Before running, set `PERSO_INTERACTIVE_API_KEY` in `apps/svelte/.env` (read by `src/lib/constant.ts`; change `persoInteractiveApiServerUrl` there only to target another environment), then run `pnpm svelte`. Session creation is handled in `src/routes/session/+server.ts`.
-
-  ```bash
-  # apps/svelte/.env
-  PERSO_INTERACTIVE_API_KEY=your-api-key
-  ```
 
 - **apps/nextjs (`@perso-interactive-sdk-web/app-nextjs`)**
   Next.js (React) demo with server-side session creation via App Router API route. Run `pnpm nextjs` to start on port 5174.
@@ -131,16 +110,20 @@ import { createSessionId, getIntroMessage } from 'perso-interactive-sdk-web/serv
   PERSO_INTERACTIVE_API_KEY = 'YOUR API KEY'
   ```
 
-- **apps/vanilla (`@perso-interactive-sdk-web/app-vanilla`)**
-  An HTML/JS demo powered by Vite. Run `pnpm vanilla` to see the basic UI and SDK integration.
-
 - **apps/typescript (`@perso-interactive-sdk-web/app-typescript`)**
-  TypeScript version of the Vanilla demo. Run `pnpm typescript` to see the same UI with type support.
+  An HTML/TypeScript demo powered by Vite. It creates the session in the browser, which exposes the API key, so use it for local testing only. Run `pnpm typescript` to start it.
 
 ## Session flow overview
 
-1. Collect the Perso Interactive API server URL and API key from the operator.
-2. Fetch configuration options using `getLLMs()`, `getTTSs()`, `getSTTs()`, `getModelStyles()`, `getPrompts()`, `getDocuments()`, `getBackgroundImages()`, and `getMcpServers()` for the UI — or call `getAllSettings()` for everything in one round-trip. These getters are exported from both the `/client` and `/server` entry points; prefer the `/server` entry to keep the API key off the browser.
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="./apps/docs/public/pipelines/recipe-5-still.svg">
+    <img src="./apps/docs/public/pipelines/recipe-5.svg" width="640" alt="Voice flows through STT, LLM, TTS and STF to the avatar">
+  </picture>
+</p>
+
+1. Collect the Perso Interactive API key from the operator.
+2. Fetch configuration options using `getLLMs()`, `getTTSs()`, `getSTTs()`, `getModelStyles()`, `getPrompts()`, `getDocuments()`, `getBackgroundImages()`, `getMcpServers()`, and `getInteractiveAgentConfigs()` for the UI — or call `getAllSettings()` for all of them except the interactive agents in one round-trip. These getters are exported from both the `/client` and `/server` entry points; prefer the `/server` entry to keep the API key off the browser.
 3. When the user clicks **START**, invoke `createSessionId` with the selected options (plus optional padding), then `createSession` with the returned `sessionId` and your client tools (`ChatTool[]`) to bind the media stream to a `<video>` element.
 4. Subscribe to chat logs and chat states to render transcripts, voice/speech controls, and availability indicators. Use client tools for app-specific actions and handle SDK errors via the provided callbacks.
 
@@ -158,8 +141,6 @@ import { createSessionId, getIntroMessage } from 'perso-interactive-sdk-web/serv
 const apiKey = 'YOUR API KEY';
 
 // 2. Create session id with configuration
-//    apiServer defaults to https://platform.perso.ai — pass it explicitly to
-//    target another environment (e.g., stage).
 const sessionId = await createSessionId({
 	apiKey,
 	params: {
@@ -190,7 +171,7 @@ return { sessionId, introMessage };
 // Import from client subpath
 import { createSession } from 'perso-interactive-sdk-web/client';
 
-// Create WebRTC session (apiServer defaults to https://platform.perso.ai)
+// Create WebRTC session
 const session = await createSession({
 	sessionId,
 	width: chatbotWidth,
@@ -198,6 +179,8 @@ const session = await createSession({
 	clientTools: clientTools ?? [] // Refer to the following reference
 });
 ```
+
+To run the conversation on an interactive agent from the Perso AI backoffice, pass `interactive_agent_config` (from `getInteractiveAgentConfigs()`) in step 1 instead of `llm_type` and `prompt`. `document` and `mcp_servers` cannot be combined with it either, and the intro message comes from the agent entry's `intro_message` instead of `getIntroMessage()`. See [Interactive agent](core/api-docs.md#interactive-agent).
 
 ### Client Side
 
@@ -218,7 +201,6 @@ import {
 const apiKey = 'YOUR API KEY';
 
 // 2. Fetch features and get session id
-//    apiServer defaults to https://platform.perso.ai
 const sessionId = await createSessionId({
 	apiKey,
 	params: {
@@ -246,7 +228,7 @@ const session = await createSession({
 });
 ```
 
-> reference) Tool calling example: [English](./packages/perso-interactive-sdk/example-guide/en/05-pipeline.ts#L228)
+> reference) Tool calling example: [English](./packages/perso-interactive-sdk/example-guide/en/05-pipeline.ts#L180)
 
 ## Example Guide
 

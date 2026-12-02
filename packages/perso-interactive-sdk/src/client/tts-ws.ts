@@ -3,22 +3,12 @@ import {
 	type TtsChunkPayload,
 	type TtsErrorPayload,
 	type TtsFinishPayload,
-	MAX_TTS_TEXT_CHARS,
 	TTS_ERROR_CODE,
 	randomId,
 	WS_TYPE,
 	type WsEnvelope
 } from '../shared/ws-protocol';
 import type { SessionSocket } from './session-socket';
-
-/**
- * How long to wait for a `tts.chunk` or the terminal frame before giving up.
- *
- * Without a bound, a server that stalls after `tts.request` would leave the
- * caller's promise pending forever. Reset on every inbound frame so a long but
- * healthy synthesis is not cut off.
- */
-const DEFAULT_IDLE_TIMEOUT_MS = 30000;
 
 /** One decoded slice of synthesized audio, in arrival order. */
 export interface TtsChunk {
@@ -43,7 +33,6 @@ export interface TtsRequestOptions {
 	outputFormat?: string;
 	/** Invoked per `tts.chunk` as audio arrives, so callers can play incrementally. */
 	onChunk?: (chunk: TtsChunk) => void;
-	idleTimeoutMs?: number;
 }
 
 type Settle = {
@@ -68,13 +57,11 @@ export class TtsRequest {
 	private readonly locale?: string;
 	private readonly outputFormat?: string;
 	private readonly onChunk?: (chunk: TtsChunk) => void;
-	private readonly idleTimeoutMs: number;
 
 	private readonly unsubscribes: Array<() => void> = [];
 	private finished = false;
 	private cancelled = false;
 	private settle: Settle | null = null;
-	private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
 	constructor(options: TtsRequestOptions) {
 		this.socket = options.socket;
@@ -82,7 +69,6 @@ export class TtsRequest {
 		this.locale = options.locale;
 		this.outputFormat = options.outputFormat;
 		this.onChunk = options.onChunk;
-		this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
 		this.id = `tts-${randomId()}`;
 	}
 
@@ -91,21 +77,7 @@ export class TtsRequest {
 		return new Promise<TtsFinishInfo>((resolve, reject) => {
 			this.settle = { resolve, reject };
 
-			// Fail locally with a message naming the cause. Sending it anyway earns
-			// an opaque server-side rejection that reads like a transport fault.
-			if (this.text.length > MAX_TTS_TEXT_CHARS) {
-				this.fail(
-					ttsStreamError({
-						reason:
-							`TTS text is ${this.text.length} chars, over the ${MAX_TTS_TEXT_CHARS} ` +
-							`the server accepts.`
-					})
-				);
-				return;
-			}
-
 			this.subscribe();
-			this.armIdleTimer();
 
 			try {
 				this.socket.send(WS_TYPE.TTS_REQUEST, this.id, {
@@ -144,7 +116,6 @@ export class TtsRequest {
 	private subscribe(): void {
 		const forRequest = (handler: (frame: WsEnvelope) => void) => (frame: WsEnvelope) => {
 			if (frame.id !== this.id) return;
-			this.armIdleTimer();
 			handler(frame);
 		};
 
@@ -174,7 +145,7 @@ export class TtsRequest {
 			}),
 			this.socket.onError((payload) => {
 				// A top-level protocol error (e.g. unknown_type) carries no request id,
-				// so fail fast here instead of waiting for the idle timeout.
+				// so it fails every request on the connection.
 				this.fail(
 					ttsStreamError({
 						reason: payload.message ?? 'session socket protocol error',
@@ -212,23 +183,7 @@ export class TtsRequest {
 		this.teardown();
 	}
 
-	private armIdleTimer(): void {
-		if (this.idleTimer !== null) clearTimeout(this.idleTimer);
-		this.idleTimer = setTimeout(() => {
-			this.fail(
-				ttsStreamError({
-					reason: `No TTS frame within ${this.idleTimeoutMs}ms`,
-					code: TTS_ERROR_CODE.IDLE_TIMEOUT
-				})
-			);
-		}, this.idleTimeoutMs);
-	}
-
 	private teardown(): void {
-		if (this.idleTimer !== null) {
-			clearTimeout(this.idleTimer);
-			this.idleTimer = null;
-		}
 		while (this.unsubscribes.length > 0) {
 			this.unsubscribes.pop()?.();
 		}

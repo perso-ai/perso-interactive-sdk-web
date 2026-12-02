@@ -44,7 +44,7 @@ key. Create the session id on your server and pass only the id to the client.
 ## Quick start
 
 The two functions you need are `createSessionId` (server) and `createSession`
-(browser). Both take a single options object — no API server URL to wire up.
+(browser). Both take a single options object.
 
 ```ts
 // --- Server (Node.js) ---

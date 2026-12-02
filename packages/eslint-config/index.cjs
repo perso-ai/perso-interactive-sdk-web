@@ -10,14 +10,12 @@ module.exports = {
 		'node_modules',
 		'dist',
 		'build',
-		'.svelte-kit',
 		'.vercel',
 		'.netlify'
 	],
 	extends: [
 		'eslint:recommended',
 		'plugin:@typescript-eslint/recommended',
-		'plugin:svelte/recommended',
 		'prettier'
 	],
 	parser: '@typescript-eslint/parser',
@@ -27,40 +25,8 @@ module.exports = {
 		project: ['./tsconfig.json'],
 		tsconfigRootDir: process.cwd()
 	},
-	settings: {
-		'svelte3/typescript': () => require('typescript')
-	},
 	plugins: ['@typescript-eslint'],
 	overrides: [
-		{
-			files: ['*.svelte'],
-			parser: 'svelte-eslint-parser',
-			parserOptions: {
-				parser: {
-					ts: '@typescript-eslint/parser'
-				},
-				extraFileExtensions: ['.svelte'],
-				project: null
-			},
-			rules: {
-				// Disable type-aware rules for svelte files (TypeScript can't process .svelte)
-				'@typescript-eslint/no-unsafe-assignment': 'off',
-				'@typescript-eslint/no-unsafe-member-access': 'off',
-				'@typescript-eslint/no-unsafe-call': 'off',
-				'@typescript-eslint/no-unsafe-return': 'off',
-				'@typescript-eslint/no-unsafe-argument': 'off',
-				// Allow Svelte component scripts to use unused exports (commonly used for props).
-				'@typescript-eslint/no-unused-vars': [
-					'warn',
-					{
-						vars: 'all',
-						args: 'after-used',
-						argsIgnorePattern: '^_',
-						ignoreRestSiblings: true
-					}
-				]
-			}
-		},
 		{
 			files: ['*.js', '*.cjs', '*.mjs'],
 			parserOptions: {

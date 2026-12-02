@@ -1,8 +1,6 @@
-# Perso Interactive SDK details (js)
+# Perso Interactive SDK details
 
-> **API server:** Use `https://platform.perso.ai` as the Perso Interactive API server URL.
->
-> Legacy `https://live-api.perso.ai` remains backward-compatible.
+> **API server:** In 1.5.x every top-level function (`getLLMs`, `createSessionId`, `createSession`, …) takes the API server URL provided by Perso as its `apiServer` argument. From 1.6 these functions take a single options object instead, for example `createSessionId({ apiKey, params })` or `createSession({ sessionId, width, height, clientTools })`, and you leave the server URL out. Removing only the first argument from a 1.5.x call does not work. `LlmProcessor` is the exception: keep `apiServer` and pass `DEFAULT_API_SERVER`.
 
 ## PersoInteractive
 
@@ -387,7 +385,7 @@ const { createSessionId } = require("perso-interactive-sdk-web/server");
 
 const app = express();
 
-const API_SERVER = "https://platform.perso.ai";
+const API_SERVER = "<api-server-url>";
 const API_KEY = process.env.PERSO_INTERACTIVE_API_KEY;
 
 app.post("/api/session", async (req, res) => {
@@ -434,7 +432,7 @@ import {
   createSession,
 } from "perso-interactive-sdk-web/client";
 
-const apiServer = "https://platform.perso.ai";
+const apiServer = "<api-server-url>";
 const apiKey = "YOUR_API_KEY"; // ⚠️ NEVER commit or expose this in production
 
 const sessionId = await createSessionId(apiServer, apiKey, {
@@ -545,8 +543,7 @@ function getSessionTemplates(
       "model"?: string | null,
       "voice"?: string | null,
       "voice_settings"?: object | null,
-      "style"?: string | null,
-      "voice_extra_data"?: object | null
+      "style"?: string | null
     },
     "stt_type": {
       "name": string,
@@ -585,7 +582,6 @@ function getSessionTemplates(
     "padding_left": number | null,
     "padding_top": number | null,
     "padding_height": number | null,
-    "extra_data": object | null,
     "mcp_servers"?: [
       {
         "mcpserver_id": string,
@@ -593,8 +589,7 @@ function getSessionTemplates(
         "description"?: string,
         "url": string,
         "transport_protocol"?: string,
-        "server_timeout_sec"?: number,
-        "extra_data"?: object | null
+        "server_timeout_sec"?: number
       }
     ],
     "created_at": string,
@@ -739,8 +734,7 @@ function getSessionInfo(apiServer: string, sessionId: string): Promise<any>;
     "service": string,
     "model": string,
     "voice": string,
-    "style": string,
-    "voice_extra_data": string
+    "style": string
   },
   "ice_servers": Array<RTCIceServer>,
   "status": string, // "CREATED", "EXCHANGED", "IN_PROGRESS", "TERMINATED"
@@ -755,8 +749,7 @@ function getSessionInfo(apiServer: string, sessionId: string): Promise<any>;
     "title": string,
     "image": string,
     "created_at": string // ex) "2024-05-02T09:05:55.395Z"
-  },
-  "extra_data": string
+  }
 }
 ```
 
@@ -1878,7 +1871,7 @@ Streams LLM responses with full tool execution support. Tool calls are executed 
 import { LlmProcessor, ChatTool, ChatState } from 'perso-interactive-sdk-web/client';
 
 const processor = new LlmProcessor({
-  apiServer: "https://platform.perso.ai",
+  apiServer: "<api-server-url>",
   sessionId: "your-session-id",
   clientTools: [weatherTool],
   callbacks: {

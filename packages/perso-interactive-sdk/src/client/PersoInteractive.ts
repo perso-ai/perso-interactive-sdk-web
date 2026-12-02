@@ -1,6 +1,7 @@
 export type { TextNormalizationDownload } from '../shared/perso_util';
 export type {
 	SessionTemplate,
+	InteractiveAgentConfig,
 	Prompt,
 	LLMType,
 	TTSType,
@@ -15,11 +16,9 @@ export type {
 	TextNormalizationConfig,
 	ModelStyleConfig,
 	ModelFile,
-	AIHumanModelFile,
 	SessionInfo,
 	SessionStatus,
-	TTSOutputFormat,
-	TTSResponse
+	TTSOutputFormat
 } from '../shared/types';
 import {
 	type Chat,
@@ -65,19 +64,18 @@ export {
 	getPrompts,
 	getDocuments,
 	getMcpServers,
+	getInteractiveAgentConfigs,
 	getTextNormalizations,
 	getTextNormalization,
 	getSessionTemplates,
 	getSessionTemplate,
 	getAllSettings,
-	makeTTS,
 	getSessionInfo
 } from '../shared/settings';
 export type {
 	ApiKeyOptions,
 	GetTextNormalizationOptions,
 	GetSessionTemplateOptions,
-	MakeTTSOptions,
 	StreamingTTSStream,
 	GetSessionInfoOptions
 } from '../shared/settings';
@@ -86,7 +84,8 @@ export type CreateSessionObjectOptions = {
 	sessionId: string;
 	width: number;
 	height: number;
-	clientTools: Array<ChatTool>;
+	/** Client tools the LLM can call. Omit for a session without client tools. */
+	clientTools?: Array<ChatTool>;
 	apiServer?: string;
 	/**
 	 * Pins the avatar video codec. When omitted, the server selects a codec
@@ -95,6 +94,12 @@ export type CreateSessionObjectOptions = {
 	 * cannot decode the requested codec.
 	 */
 	videoCodec?: VideoCodec;
+	/**
+	 * Unstable. Carries options for experimental features without adding a
+	 * public option for each one. Keys are not documented and may change or
+	 * disappear in any release; keys the SDK does not know are ignored.
+	 */
+	experimental?: Record<string, unknown>;
 };
 
 /**
@@ -106,69 +111,42 @@ export type CreateSessionObjectOptions = {
  */
 export function createSession(options: CreateSessionObjectOptions): Promise<Session>;
 /**
- * Creates a Session with SDK-driven STT/TTS (current mode): speech is
- * exchanged through the session WebSocket (and the one-shot `/tts/` endpoint
- * for container formats) rather than over a WebRTC audio track.
+ * Creates a Session with SDK-driven STT/TTS: the SDK exchanges speech with the
+ * server over the session WebSocket and only receives audio over WebRTC.
  */
 export function createSession(
 	apiServer: string,
 	sessionId: string,
 	width: number,
 	height: number,
-	clientTools: Array<ChatTool>
-): Promise<Session>;
-/**
- * Creates a Session with bidirectional WebRTC audio (legacy mode).
- * @deprecated Legacy voice chat mode will be removed in a future version.
- *   Use the 5-argument overload with SDK-driven STT/TTS instead.
- */
-export function createSession(
-	apiServer: string,
-	sessionId: string,
-	width: number,
-	height: number,
-	enableVoiceChat: boolean,
-	clientTools: Array<ChatTool>
+	clientTools?: Array<ChatTool>
 ): Promise<Session>;
 export async function createSession(
 	apiServerOrOptions: string | CreateSessionObjectOptions,
 	sessionId?: string,
 	width?: number,
 	height?: number,
-	enableVoiceChatOrClientTools?: boolean | Array<ChatTool>,
 	clientTools?: Array<ChatTool>
 ): Promise<Session> {
 	if (typeof apiServerOrOptions === 'object') {
 		const options = apiServerOrOptions;
-		const resolved = resolveApiServer(options.apiServer);
 		return await cs(
-			resolved,
+			resolveApiServer(options.apiServer),
 			options.sessionId,
 			options.width,
 			options.height,
 			options.clientTools,
-			options.videoCodec
+			options.videoCodec,
+			options.experimental
 		);
 	}
 
-	const resolvedApiServer = resolveApiServer(apiServerOrOptions);
-
-	if (typeof enableVoiceChatOrClientTools === 'boolean') {
-		return await cs(
-			resolvedApiServer,
-			sessionId as string,
-			width as number,
-			height as number,
-			enableVoiceChatOrClientTools,
-			clientTools ?? []
-		);
-	}
 	return await cs(
-		resolvedApiServer,
+		resolveApiServer(apiServerOrOptions),
 		sessionId as string,
 		width as number,
 		height as number,
-		enableVoiceChatOrClientTools as Array<ChatTool>
+		clientTools
 	);
 }
 

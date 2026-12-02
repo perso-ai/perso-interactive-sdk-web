@@ -1,7 +1,6 @@
-# Perso Interactive SDK details (js)
+# Perso Interactive SDK details
 
-The Perso Interactive SDK talks to the Perso production API server
-(`https://platform.perso.ai`) by default. All SDK calls take an options object —
+The Perso Interactive SDK connects to the Perso service for you. All SDK calls take an options object —
 you only need to provide your API key and the call-specific arguments.
 
 ## PersoInteractive
@@ -624,8 +623,7 @@ const templates = await getSessionTemplates({ apiKey });
       "model"?: string | null,
       "voice"?: string | null,
       "voice_settings"?: object | null,
-      "style"?: string | null,
-      "voice_extra_data"?: object | null
+      "style"?: string | null
     },
     "stt_type": {
       "name": string,
@@ -664,7 +662,6 @@ const templates = await getSessionTemplates({ apiKey });
     "padding_left": number | null,
     "padding_top": number | null,
     "padding_height": number | null,
-    "extra_data": object | null,
     "mcp_servers"?: [
       {
         "mcpserver_id": string,
@@ -672,8 +669,7 @@ const templates = await getSessionTemplates({ apiKey });
         "description"?: string,
         "url": string,
         "transport_protocol"?: string,
-        "server_timeout_sec"?: number,
-        "extra_data"?: object | null
+        "server_timeout_sec"?: number
       }
     ],
     "created_at": string,
@@ -749,9 +745,8 @@ const result = await makeTTS({
 
 > **Server-side only**: Available from `perso-interactive-sdk-web/server`.
 
-Server-side alias for the internal `PersoUtil` class. Exposes low-level static methods
-for direct API calls (e.g., `getLLMs`, `getPrompts`, `getModelStyles`).
-Most users should prefer the top-level convenience functions instead.
+Server-side alias for the internal `PersoUtil` class, kept for internal use. Use the
+top-level functions above (for example `getLLMs({ apiKey })`) instead.
 
 ### Get session info
 
@@ -800,8 +795,7 @@ const info = await getSessionInfo({ sessionId });
     "service": string,
     "model": string,
     "voice": string,
-    "style": string,
-    "voice_extra_data": string
+    "style": string
   },
   "ice_servers": Array<RTCIceServer>,
   "status": string, // "CREATED", "EXCHANGED", "IN_PROGRESS", "TERMINATED"
@@ -816,8 +810,7 @@ const info = await getSessionInfo({ sessionId });
     "title": string,
     "image": string,
     "created_at": string // ex) "2024-05-02T09:05:55.395Z"
-  },
-  "extra_data": string
+  }
 }
 ```
 
@@ -1887,7 +1880,7 @@ class LlmProcessor {
 
 ```typescript
 interface LlmProcessorConfig {
-  apiServer: string;
+  apiServer: string; // pass DEFAULT_API_SERVER
   sessionId: string;
   clientTools: Array<ChatTool>;
   callbacks: LlmProcessorCallbacks;
@@ -1896,7 +1889,7 @@ interface LlmProcessorConfig {
 
 | Property | Description |
 |----------|-------------|
-| `apiServer` | Perso API server URL |
+| `apiServer` | Pass `DEFAULT_API_SERVER` (exported from `perso-interactive-sdk-web/client`) |
 | `sessionId` | Session ID for the LLM conversation |
 | `clientTools` | Default client tools available for LLM tool calling |
 | `callbacks` | Callback functions for side effects |
@@ -1936,10 +1929,10 @@ Streams LLM responses with full tool execution support. Tool calls are executed 
 **Example usage:**
 
 ```typescript
-import { LlmProcessor, ChatTool, ChatState } from 'perso-interactive-sdk-web/client';
+import { LlmProcessor, ChatTool, ChatState, DEFAULT_API_SERVER } from 'perso-interactive-sdk-web/client';
 
 const processor = new LlmProcessor({
-  apiServer: "https://platform.perso.ai",
+  apiServer: DEFAULT_API_SERVER,
   sessionId: "your-session-id",
   clientTools: [weatherTool],
   callbacks: {

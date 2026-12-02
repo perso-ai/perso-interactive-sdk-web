@@ -102,6 +102,12 @@ export interface LlmToolCall {
 	id: string;
 	type: string;
 	function: { name: string; arguments: string };
+	/**
+	 * Set by the server on interactive-agent turns: the agent decides per call
+	 * whether the turn ends with the tool result. When present it overrides the
+	 * `executeOnly` declared on the local `ChatTool`.
+	 */
+	execute_only?: boolean;
 }
 
 export interface LlmToolCallPayload {
@@ -223,10 +229,14 @@ export interface LlmRequestPayload {
 
 /** One TTS synthesis request (protocol section 6). */
 export interface TtsRequestPayload {
-	/** Capped at {@link MAX_TTS_TEXT_CHARS}. */
+	/** The server caps the length and rejects longer text with `bad_request`. */
 	text: string;
 	locale?: string;
-	/** Only `pcm_24000` (alias `pcm`) is accepted over WS; others draw `bad_request`. */
+	/**
+	 * A streamable voice accepts only `pcm_24000` (alias `pcm`); any other voice
+	 * also takes the container formats. A container format on a streamable voice
+	 * draws `bad_request`; the server does not answer an unknown value.
+	 */
 	output_format?: string;
 }
 
@@ -326,9 +336,7 @@ export const TTS_ERROR_CODE = {
 	/** `tts.request` exceeded the per-WS in-flight cap. */
 	BUSY: 'tts_busy',
 	/** Throttle bucket exceeded; payload carries `retry_after_ms`. */
-	RATE_LIMITED: 'ws_rate_limited',
-	/** SDK-raised: no `tts.chunk`/`tts.finish` arrived within the idle window. */
-	IDLE_TIMEOUT: 'tts_idle_timeout'
+	RATE_LIMITED: 'ws_rate_limited'
 } as const;
 
 /**
@@ -403,8 +411,6 @@ export const MAX_STT_CHUNK_B64_CHARS = 512 * 1024;
  */
 /** `stt.request.audio_b64` — whole-utterance cap (distinct from the streaming chunk cap). */
 export const MAX_STT_AUDIO_B64_CHARS = 5 * 1024 * 1024;
-/** `tts.request.text`. */
-export const MAX_TTS_TEXT_CHARS = 4000;
 /** `llm.request.messages`, measured as serialized JSON length. */
 export const MAX_LLM_MESSAGES_CHARS = 512 * 1024;
 /** `llm.request.tools`, measured as serialized JSON length. */

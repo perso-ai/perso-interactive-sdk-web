@@ -9,8 +9,8 @@
  *
  * 1. Voice Chat (STT → LLM → TTS → STF): User speech → AI response → Avatar speaks
  * 2. Text Chat + Avatar Speech (LLM → TTS → STF): Text input → AI response → Avatar speaks
- * 3. processChat Simple Mode (deprecated): Execute the entire pipeline in one line
- * 4. Intro Message: Avatar greets when session starts
+ * 3. Intro Message: Avatar greets when session starts
+ * 4. Tool calling: the LLM invokes a client-side function mid-turn
  */
 
 import {
@@ -82,8 +82,13 @@ async function example_voiceChat_fullPipeline(session: Session) {
 	// ── Step 4: STF — Avatar lip-sync with the speech ──────────────────
 
 	// Passing audioBlob to STF makes the avatar move its mouth in sync with the audio.
-	// The third parameter (message) is the text to display in the chat log.
-	await session.processSTF(audioBlob, 'wav', aiResponse);
+	// The second parameter is an optional caption echoed on the server's `stf` response.
+	try {
+		await session.processSTF(audioBlob, aiResponse);
+	} catch (error) {
+		console.error('STF failed:', error); // STFError; processSTF() rejects on failure
+		return;
+	}
 
 	console.log('Voice chat pipeline complete!');
 }
@@ -101,8 +106,10 @@ async function example_voiceChat_fullPipeline(session: Session) {
  * Simpler than voice chat since there's no STT step.
  */
 async function example_textChat_withAvatar(session: Session, userMessage: string) {
-	// Generate AI response with LLM
-	const llmGenerator = session.processLLM({ message: userMessage });
+	// Generate AI response with LLM. processLLM() throws on an empty message.
+	const message = userMessage.trim();
+	if (message.length === 0) return;
+	const llmGenerator = session.processLLM({ message });
 	let aiResponse = '';
 
 	for await (const chunk of llmGenerator) {
@@ -120,48 +127,16 @@ async function example_textChat_withAvatar(session: Session, userMessage: string
 	const audioBlob = await session.processTTS(aiResponse);
 	if (!audioBlob) return;
 
-	// Avatar lip-sync with STF
-	await session.processSTF(audioBlob, 'wav', aiResponse);
+	// Avatar lip-sync with STF (rejects with STFError on failure)
+	try {
+		await session.processSTF(audioBlob, aiResponse);
+	} catch (error) {
+		console.error('STF failed:', error);
+	}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Pattern 3 (deprecated): processChat — Execute entire pipeline in one line
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * @deprecated processChat() is deprecated. Use processLLM() -> processTTS() ->
- * processSTF() instead (Patterns 1 and 2). Its behavior is unchanged for
- * existing callers, and this example is kept for them.
- *
- * processChat() automatically performs LLM call + avatar speech.
- *
- * Produces nearly the same result as "Pattern 2" above,
- * but also automatically handles chat log management and conversation history.
- *
- * Differences:
- *   processChat() (deprecated) — LLM + avatar speech automatic, history auto-managed
- *   processLLM() + TTS/STF     — Manual control of each step, intermediate processing possible
- */
-async function example_processChat_pipeline(session: Session) {
-	// Receive results via event subscriptions
-	session.subscribeChatLog((chatLog: Array<Chat>) => {
-		const latest = chatLog[0];
-		console.log(`[${latest.isUser ? 'Me' : 'AI'}] ${latest.text}`);
-	});
-
-	session.subscribeChatStates((states: Set<ChatState>) => {
-		if (states.size === 0) console.log('✅ Idle');
-		if (states.has(ChatState.LLM)) console.log('🤖 Generating AI response...');
-		if (states.has(ChatState.ANALYZING)) console.log('🎬 Generating lip-sync...');
-		if (states.has(ChatState.SPEAKING)) console.log('🗣️ Avatar is speaking...');
-	});
-
-	// Execute the entire pipeline in one line!
-	session.processChat('How is the weather in Seoul today?');
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Pattern 4: Intro Message — Avatar greeting when session starts
+// Pattern 3: Intro Message — Avatar greeting when session starts
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -171,9 +146,13 @@ async function example_processChat_pipeline(session: Session) {
  *
  * You can use an introMessage issued from the server,
  * or specify a custom greeting.
+ *
+ * The greeting is not part of the LLM history: processLLM() remembers only its
+ * own turns. If the LLM should know what the avatar said first, put it in the
+ * prompt.
  */
-async function example_introMessage(apiServerUrl: string, sessionId: string, introMessage: string) {
-	const session = await createSession(apiServerUrl, sessionId, 1080, 1920, []);
+async function example_introMessage(sessionId: string, introMessage: string) {
+	const session = await createSession({ sessionId, width: 1080, height: 1920, clientTools: [] });
 
 	// Connect avatar video to the video element
 	const videoElement = document.querySelector('video') as HTMLVideoElement;
@@ -182,40 +161,20 @@ async function example_introMessage(apiServerUrl: string, sessionId: string, int
 	// Wait briefly for session connection to stabilize, then play the greeting
 	if (introMessage && introMessage.length > 0) {
 		setTimeout(async () => {
-			const audioBlob = await session.processTTS(introMessage);
-			if (audioBlob) {
-				await session.processSTF(audioBlob, 'wav', introMessage);
+			try {
+				const audioBlob = await session.processTTS(introMessage);
+				if (audioBlob) {
+					await session.processSTF(audioBlob, introMessage); // rejects with STFError on failure
+				}
+			} catch (error) {
+				console.error('Intro failed:', error);
 			}
 		}, 1000);
 	}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Pattern 5 (deprecated): STT → processChat (Voice Input → Auto Pipeline)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * @deprecated processChat() is deprecated — chain STT into processLLM() ->
- * processTTS() -> processSTF() instead (Pattern 1). Kept for existing callers.
- *
- * After converting speech to text with STT, passing it to processChat()
- * automatically handles LLM call → avatar speech.
- */
-async function example_stt_to_processChat(session: Session) {
-	// Start recording
-	await session.startProcessSTT();
-
-	// (When the user finishes speaking)
-	const text = await session.stopProcessSTT('en');
-
-	if (text.trim().length > 0) {
-		// processChat() (deprecated) automatically handles LLM → avatar speech.
-		session.processChat(text);
-	}
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Pattern 6: Conversation Pipeline with Tool Calling
+// Pattern 4: Conversation Pipeline with Tool Calling
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -223,11 +182,10 @@ async function example_stt_to_processChat(session: Session) {
  *
  * Example: "What's the weather in Seoul?" → AI calls get_weather tool → Responds with the result
  *
- * Tool call execution + follow-up LLM calls are handled automatically on the
- * recommended processLLM() path as well; processChat() (deprecated) is used
- * here for brevity.
+ * Tool call execution + follow-up LLM calls are handled automatically inside
+ * processLLM().
  */
-async function example_pipeline_withTools(apiServerUrl: string, sessionId: string) {
+async function example_pipeline_withTools(sessionId: string) {
 	// ── 1) Define Tools ─────────────────────────────────────────────────
 
 	const weatherTool = new ChatTool(
@@ -266,17 +224,34 @@ async function example_pipeline_withTools(apiServerUrl: string, sessionId: strin
 
 	// ── 2) Create session with tools ────────────────────────────────────
 
-	const session = await createSession(apiServerUrl, sessionId, 1080, 1920, [weatherTool]);
+	const session = await createSession({
+		sessionId,
+		width: 1080,
+		height: 1920,
+		clientTools: [weatherTool]
+	});
 
 	// ── 3) Start conversation ───────────────────────────────────────────
 
-	// processChat() (deprecated; processLLM() runs the same tool-call loop):
+	// processLLM():
 	//   1. Sends the message to the LLM
 	//   2. AI decides to call the get_weather tool
 	//   3. Executes the tool (the function defined above)
 	//   4. Makes a follow-up LLM call including the result
-	//   5. Avatar reads the final response aloud
-	session.processChat("What's the weather like in Seoul?");
+	// Then speak the final response (Pattern 2).
+	// The session's clientTools apply to every turn; pass `tools` only to override them.
+	try {
+		let reply = '';
+		for await (const chunk of session.processLLM({ message: "What's the weather like in Seoul?" })) {
+			if (chunk.type === 'error') throw chunk.error; // not reported to setErrorHandler()
+			if (chunk.type === 'message' && chunk.finish) reply = chunk.message;
+		}
+		if (!reply) return;
+		const audioBlob = await session.processTTS(reply);
+		if (audioBlob) await session.processSTF(audioBlob, reply); // rejects on STF failure
+	} catch (error) {
+		console.error('Turn failed:', error);
+	}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -293,19 +268,20 @@ async function example_pipeline_withTools(apiServerUrl: string, sessionId: strin
  * 5. Session teardown + cleanup
  */
 async function example_fullLifecycle(
-	apiServerUrl: string,
 	sessionId: string,
 	introMessage: string
 ) {
 	// ── 1) Create Session ───────────────────────────────────────────────
 
-	const session = await createSession(apiServerUrl, sessionId, 1080, 1920, []);
+	const session = await createSession({ sessionId, width: 1080, height: 1920, clientTools: [] });
 
 	// ── 2) Subscribe to Events ──────────────────────────────────────────
 
 	const unsubscribes: Array<() => void> = [];
 
-	// Subscribe to chat log
+	// Subscribe to chat log. Only processTTSTF() writes to it; the
+	// processTTS() → processSTF() patterns in this file do not, so an app using
+	// them keeps its own message list.
 	unsubscribes.push(
 		session.subscribeChatLog((chatLog: Array<Chat>) => {
 			console.log('Chat log updated:', chatLog.length, 'messages');
@@ -319,7 +295,9 @@ async function example_fullLifecycle(
 		})
 	);
 
-	// Error handler
+	// Error handler: failures reported after a call has returned (TTS, STF
+	// server rejections). A dropped connection fires onClose() below instead,
+	// and LLM failures arrive as `error` chunks from processLLM().
 	unsubscribes.push(
 		session.setErrorHandler((error: Error) => {
 			console.error('SDK error:', error);
@@ -349,23 +327,24 @@ async function example_fullLifecycle(
 
 	if (introMessage && introMessage.length > 0) {
 		setTimeout(async () => {
-			const audioBlob = await session.processTTS(introMessage);
-			if (audioBlob) {
-				await session.processSTF(audioBlob, 'wav', introMessage);
+			try {
+				const audioBlob = await session.processTTS(introMessage);
+				if (audioBlob) {
+					await session.processSTF(audioBlob, introMessage); // rejects with STFError on failure
+				}
+			} catch (error) {
+				console.error('Intro failed:', error);
 			}
 		}, 1000);
 	}
 
 	// ── 5) Conversation (called based on user interaction) ──────────────
 
-	// Text chat — see Pattern 2 for the recommended processLLM() path
-	// (processChat() is deprecated but unchanged for existing callers)
-	// session.processChat('Hello!');
+	// Text chat — see Pattern 2
+	// await example_textChat_withAvatar(session, 'Hello!');
 
-	// Voice chat — see Pattern 1 for the recommended step-by-step path
-	// await session.startProcessSTT();
-	// const text = await session.stopProcessSTT('en');
-	// session.processChat(text);
+	// Voice chat — see Pattern 1
+	// await example_voiceChat_fullPipeline(session);
 
 	// ── 6) End Session ──────────────────────────────────────────────────
 
@@ -378,9 +357,7 @@ async function example_fullLifecycle(
 export {
 	example_voiceChat_fullPipeline,
 	example_textChat_withAvatar,
-	example_processChat_pipeline,
 	example_introMessage,
-	example_stt_to_processChat,
 	example_pipeline_withTools,
 	example_fullLifecycle
 };

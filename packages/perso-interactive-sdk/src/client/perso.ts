@@ -1,6 +1,5 @@
 import { STFError, Timeout } from '../shared/error';
 import { PersoUtil, SessionCapabilityName, SessionEvent } from '../shared/perso_util';
-import { decodeTTSAudio } from '../shared/audio';
 import { VideoCodec } from './types';
 
 interface Status {
@@ -17,6 +16,7 @@ export class Perso extends EventTarget {
 	streams: Array<MediaStream> = [];
 	pingTime: number;
 	pingIntervalId: ReturnType<typeof setInterval> | null = null;
+	#closeReported = false;
 
 	/**
 	 * Hooks a peer/data channel pair to status/ping listeners so consumers can
@@ -88,18 +88,18 @@ export class Perso extends EventTarget {
 	/**
 	 * Negotiates WebRTC connectivity and waits until the first remote stream is ready.
 	 *
-	 * When an optional `stream` is provided (legacy bidirectional mode), the stream's
-	 * tracks are added to the peer connection so the server can receive client audio.
-	 * Without a stream the audio transceiver is set to receive-only.
+	 * Video is receive-only. Audio is too, unless a `microphone` is given: its
+	 * audio tracks are then sent to the server (experimental).
+	 * Its video tracks are never sent.
 	 *
 	 * @param apiServer Perso API server URL.
 	 * @param sessionId Session identifier created via `createSessionId`.
 	 * @param width Desired avatar canvas width.
 	 * @param height Desired avatar canvas height.
-	 * @param stream Optional local media stream for bidirectional audio (legacy mode).
 	 * @param videoCodec Optional video codec to pin. When set, the SDP offer is
 	 *   filtered to this codec so the server must answer with it; when omitted the
 	 *   server selects a codec during negotiation.
+	 * @param microphone Experimental: local audio sent to the server.
 	 * @returns Ready-to-use `Perso` instance, or `null` when the session has no STF capability.
 	 * @throws ApiError When session event or WebRTC negotiation fails.
 	 * @throws Timeout When remote streams fail to arrive in time.
@@ -110,8 +110,8 @@ export class Perso extends EventTarget {
 		sessionId: string,
 		width: number,
 		height: number,
-		stream?: MediaStream,
-		videoCodec?: VideoCodec
+		videoCodec?: VideoCodec,
+		microphone?: MediaStream
 	): Promise<Perso | null> {
 		const sessionInfo = await PersoUtil.getSessionInfo(apiServer, sessionId);
 		const hasSTF =
@@ -150,13 +150,9 @@ export class Perso extends EventTarget {
 		let dc = pc.createDataChannel('message', { protocol: 'message' });
 		let obj = new Perso(pc, dc);
 
-		if (stream) {
-			// Legacy bidirectional mode: send local audio tracks to the server
-			stream.getTracks().forEach(function (track) {
-				pc.addTrack(track, stream);
-			});
+		if (microphone) {
+			for (const track of microphone.getAudioTracks()) pc.addTrack(track, microphone);
 		} else {
-			// New mode: receive-only audio
 			pc.addTransceiver('audio', { direction: 'recvonly' });
 		}
 
@@ -233,10 +229,22 @@ export class Perso extends EventTarget {
 
 	/**
 	 * Emits a `status` custom event so that UI-layer consumers can react to
-	 * connection lifecycle updates.
+	 * connection lifecycle updates. The first `live: false` status is final:
+	 * later ones are dropped, and the keepalive stops.
 	 * @param status Status payload describing the session health.
 	 */
 	#changeStatus(status: Status) {
+		// Each teardown path reports its own close, and `dc.close()` fires the
+		// channel's close event after the fact. Only the first says how the
+		// session ended; passing the rest on made `onClose` report a user's own
+		// stop as a lost connection too.
+		if (this.#closeReported) return;
+		if (!status.live) {
+			this.#closeReported = true;
+			// `pc.close()` may close the channel without the close event that
+			// otherwise stops the keepalive.
+			if (this.pingIntervalId != null) clearInterval(this.pingIntervalId);
+		}
 		this.dispatchEvent(
 			new CustomEvent('status', {
 				detail: status
@@ -334,37 +342,6 @@ export class Perso extends EventTarget {
 	}
 
 	/**
-	 * Signals the remote agent to start buffering microphone audio.
-	 */
-	recordStart() {
-		this.sendMessage('record-start', {});
-	}
-
-	/**
-	 * Stops recording and asks the server to run speech-to-text optionally using
-	 * a specific language.
-	 * @param language Optional language code for STT.
-	 */
-	recordEndStt(language?: string) {
-		this.sendMessage('record-end-stt', {
-			language
-		});
-	}
-
-	/**
-	 * Stops recording and translates the captured speech from `src_lang` to
-	 * `dst_lang`.
-	 * @param src_lang Source language code.
-	 * @param dst_lang Destination language code.
-	 */
-	recordEndTranslate(src_lang: string, dst_lang: string) {
-		this.sendMessage('record-end-translate', {
-			src_lang,
-			dst_lang
-		});
-	}
-
-	/**
 	 * Resizes the render canvas of the avatar/video surface on the remote side.
 	 * @param width Target width in CSS pixels.
 	 * @param height Target height in CSS pixels.
@@ -422,13 +399,10 @@ export class Perso extends EventTarget {
 		};
 	}
 
-	async tts(base64: string, resample: boolean = true): Promise<Blob> {
-		return decodeTTSAudio(base64, resample);
-	}
-
 	/**
 	 * Tears down the PeerConnection due to remote/network failure and emits a
-	 * timeout status so the UI can inform users.
+	 * timeout status so the UI can inform users. The teardown always runs; the
+	 * status is skipped when a close was already reported.
 	 */
 	private close() {
 		this.dc.close();
@@ -442,7 +416,8 @@ export class Perso extends EventTarget {
 
 	/**
 	 * Allows callers to gracefully terminate a session themselves and emit a
-	 * successful status code for analytics.
+	 * successful status code. The channel and the PeerConnection are always
+	 * closed; the status is skipped when a close was already reported.
 	 */
 	closeSelf() {
 		this.dc.close();
@@ -508,10 +483,6 @@ export interface STFMessage {
 	duration: number;
 }
 
-export interface STTMessage {
-	text: string;
-}
-
 /**
  * A command the server refused, echoed back with the `type` it refused.
  *
@@ -522,8 +493,4 @@ export interface STTMessage {
 export interface ControlErrorMessage {
 	code: string;
 	type: string;
-}
-
-export interface STTErrorMessage {
-	code: number;
 }

@@ -6,13 +6,16 @@ import { resampleAudio, TTS_TARGET_SAMPLE_RATE } from './audio-resampler';
  * Decodes Base64-encoded TTS audio and optionally resamples it to the
  * target sample rate used by the SDK.
  *
- * @param base64 Base64-encoded audio data from the TTS API.
+ * @param audio Base64-encoded audio from the TTS API, or the already-decoded bytes.
  * @param resample Whether to resample to the SDK target rate (default: true).
  * @returns Decoded (and optionally resampled) audio as a Blob.
- * @throws TTSDecodeError When the Base64 data is invalid.
+ * @throws TTSDecodeError When a Base64 string is invalid.
  */
-export async function decodeTTSAudio(base64: string, resample: boolean = true): Promise<Blob> {
-	const arrayBuffer = base64ToArrayBuffer(base64);
+export async function decodeTTSAudio(
+	audio: string | ArrayBuffer,
+	resample: boolean = true
+): Promise<Blob> {
+	const arrayBuffer = typeof audio === 'string' ? base64ToArrayBuffer(audio) : audio;
 	const mimeType = detectAudioMimeType(arrayBuffer);
 
 	if (!resample) {
@@ -115,37 +118,6 @@ async function decodeAndResample(
 		await audioContext.close?.();
 	}
 }
-
-/**
- * Normalizes a caller-provided STF audio format hint into the canonical
- * `'wav' | 'mp3'` value the backend expects.
- *
- * Accepts the canonical values, common MIME types, or `undefined`/empty to
- * derive from the Blob's own `type` field. Falls back to `'wav'` when the
- * type is missing or unknown.
- *
- * @param format Caller-provided format hint (canonical, MIME, or undefined).
- * @param file Audio blob whose `type` is used as a fallback source of truth.
- * @returns `'wav'` or `'mp3'`.
- */
-export function normalizeAudioFormat(format: string | undefined | null, file: Blob): 'wav' | 'mp3' {
-	const canonical = (value: string | undefined | null): 'wav' | 'mp3' | null => {
-		if (!value) return null;
-		// Strip MIME parameters (e.g. `audio/mpeg; codecs=mp3`) before matching.
-		const lower = value.toLowerCase().split(';')[0].trim();
-		if (lower === 'mp3' || lower === 'audio/mpeg' || lower === 'audio/mp3') return 'mp3';
-		if (
-			lower === 'wav' ||
-			lower === 'audio/wav' ||
-			lower === 'audio/x-wav' ||
-			lower === 'audio/wave'
-		)
-			return 'wav';
-		return null;
-	};
-	return canonical(format) ?? canonical(file.type) ?? 'wav';
-}
-
 function detectAudioMimeType(data: ArrayBuffer): string {
 	const view = new Uint8Array(data);
 	if (view.length >= 4) {
