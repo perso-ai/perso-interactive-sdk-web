@@ -23,7 +23,7 @@
   &nbsp;•&nbsp;
   <a href="./packages/perso-interactive-sdk/example-guide/en/README.md">Example Guide</a>
   &nbsp;•&nbsp;
-  <a href="https://perso-ai.github.io/perso-interactive-sdk-web/docs/api/">API Reference</a>
+  <a href="https://perso-ai.github.io/perso-interactive-sdk-web/docs/">API Reference</a>
 </p>
 
 ---
