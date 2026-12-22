@@ -14,7 +14,7 @@ export function formatSize(bytes: number): string {
 }
 
 export async function processSTF(session: Session, file: File): Promise<void> {
-	await session.processSTF(file, '');
+	await session.processSTF(file);
 }
 
 export function setupDropZone(

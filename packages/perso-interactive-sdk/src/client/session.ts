@@ -60,7 +60,7 @@ import { SESSION_SOCKET_CODE, STT_ERROR_CODE, TTS_ERROR_CODE } from '../shared/w
 import {
 	Perso,
 	type ControlErrorMessage,
-	type STFMessage
+	type RenderStateMessage
 } from './perso';
 import { STF_STREAM_SAMPLE_RATE, StfStream } from './stf-stream';
 
@@ -198,7 +198,6 @@ export class Session {
 	private chatLogHandler: EventTarget = new EventTarget();
 	private errorHandler: EventTarget = new EventTarget();
 
-	private lastStfTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
 	private activeStfStream: StfStream | null = null;
 	/** WebSocket TTS requests in flight, so a barge-in can stop them at once. */
 	private readonly activeTtsRequests = new Set<TtsRequest>();
@@ -209,14 +208,20 @@ export class Session {
 	 * clearBuffer() and close() fire every hook.
 	 */
 	private callCancels = new Set<() => void>();
-	private stfTotalDuration: number = 0;
-	private stfTimeoutStartTime: number = 0;
 
 	private chatLog: Array<Chat> = [];
 	private llmProcessor!: LlmProcessor;
 
 	/** Bumped by resetChatState(); see {@link releaseChatState}. */
 	private chatStateEpoch = 0;
+	/**
+	 * Whether this session opened a turn on the channel since the last
+	 * resetChatState(); a call still decoding or waiting for its first chunk has
+	 * not. Gates `rendering`: frames carry no turn id, so a stale `stf` arriving
+	 * after a clear can release the next turn's ANALYZING ref, and ANALYZING
+	 * alone cannot tell whether a turn is pending.
+	 */
+	private turnSentSinceReset = false;
 	private chatStateMap: Map<ChatState, number> = new Map([
 		[ChatState.RECORDING, 0],
 		[ChatState.LLM, 0],
@@ -266,13 +271,14 @@ export class Session {
 	/**
 	 * processSTF turns between their first audio write and the end of the call,
 	 * which comes once `StfStream.end()` has handed the last frames to the data
-	 * channel's `send()`; the browser may still be transmitting them. The server
-	 * reports an STF turn's speech only after its stream ends, so SPEAKING stays
-	 * off while a turn is sent. This covers sending, not playback: until the
-	 * `stf` reply sets SPEAKING, neither guard is on. A Blob turn dequeued right
-	 * behind another writes its audio before that call's `finally`, so it still
-	 * counts the earlier turn and is not measured; a live turn awaits its source
-	 * first and is measured.
+	 * channel's `send()`; the browser may still be transmitting them. SPEAKING
+	 * comes on only when the server's `rendering` arrives, so this covers the
+	 * turn until then. Neither guard covers the end of playback: SPEAKING ends at
+	 * the server's `idle`, about half a second before that audio stops, so a node
+	 * started in that tail is measured unless its first read already hears
+	 * speech. A Blob turn dequeued right behind another writes its audio before
+	 * that call's `finally`, so it still counts the earlier turn and is not
+	 * measured; a live turn awaits its source first and is measured.
 	 */
 	private stfTurnsSending = 0;
 
@@ -323,38 +329,27 @@ export class Session {
 		perso.subscribeStatus((event: CustomEvent) => {
 			if (event.detail?.live === false) {
 				this.stopHeartbeat();
+				// A closed channel delivers no `idle`, so nothing else would end it.
+				this.setChatState(null, ChatState.SPEAKING);
 			}
 		});
 
-		perso.setMessageCallback('stf', (data: STFMessage) => {
-			if (
-				!this.chatStateMap.get(ChatState.ANALYZING) &&
-				!this.chatStateMap.get(ChatState.SPEAKING)
-			) {
-				return;
-			}
-			this.setChatState(ChatState.SPEAKING, ChatState.ANALYZING);
-			if (this.lastStfTimeoutHandle !== null) {
-				clearTimeout(this.lastStfTimeoutHandle);
+		// The reply answers one turn. SPEAKING is left to `render-state`.
+		perso.setMessageCallback('stf', () => {
+			this.setChatState(null, ChatState.ANALYZING);
+		});
 
-				let currentTime = Date.now();
-				this.stfTotalDuration += data.duration + 1000 - (currentTime - this.stfTimeoutStartTime);
-				this.stfTimeoutStartTime = currentTime;
-				this.lastStfTimeoutHandle = setTimeout(() => {
-					this.lastStfTimeoutHandle = null;
-					this.stfTimeoutStartTime = 0;
-					this.stfTotalDuration = 0;
-					this.setChatState(null, ChatState.SPEAKING);
-				}, this.stfTotalDuration);
-			} else {
-				this.stfTimeoutStartTime = Date.now();
-				this.stfTotalDuration = data.duration + 2000;
-				this.lastStfTimeoutHandle = setTimeout(() => {
-					this.lastStfTimeoutHandle = null;
-					this.stfTimeoutStartTime = 0;
-					this.stfTotalDuration = 0;
-					this.setChatState(null, ChatState.SPEAKING);
-				}, this.stfTotalDuration);
+		// SPEAKING mirrors the server's render queue. `rendering` counts only once
+		// this session sent a turn since the last clear, so a stale `rendering`
+		// for a cleared turn, or a server-started turn (the experimental VAD)
+		// before any turn of ours, leaves it off. `idle` comes when the server
+		// finishes rendering, about half a second before the client finishes
+		// playing that audio.
+		perso.setMessageCallback('render-state', (data?: RenderStateMessage) => {
+			if (data?.state === 'idle') {
+				this.setChatState(null, ChatState.SPEAKING);
+			} else if (data?.state === 'rendering' && this.turnSentSinceReset) {
+				this.setChatState(ChatState.SPEAKING);
 			}
 		});
 
@@ -366,13 +361,18 @@ export class Session {
 	/**
 	 * Gives back the state a refused command was holding, and reports it.
 	 *
-	 * A refused turn never produces the `stf` response that would promote it to
-	 * SPEAKING, so its `ANALYZING` ref has to come back here or the session sits
+	 * A refused turn never produces the `stf` response that would answer it, so
+	 * its `ANALYZING` ref has to come back here or the session sits
 	 * in `ANALYZING` for good — silently, since nothing else reads these frames.
 	 *
 	 * Only the frame that opens a turn releases a ref. A server that refuses
 	 * `stf-streaming-start` refuses every `-data` frame behind it too, and
 	 * releasing on those would take the ref of a different turn still in flight.
+	 *
+	 * An `exception` reply carries no `type`, so it releases nothing and is only
+	 * reported. The SDK does not send frames that fail validation, and a `-data`
+	 * frame that fails inside an open turn still gets its `stf` reply, which
+	 * releases the ref.
 	 */
 	private handleControlError(data: ControlErrorMessage) {
 		const type = data?.type ?? '';
@@ -502,28 +502,34 @@ export class Session {
 	 *   chunk must already be mono 24 kHz — Float32 in [-1, 1] or s16le bytes.
 	 *   The turn opens at the first chunk and closes when the source ends.
 	 *
-	 * The session enters `ANALYZING` and is promoted to `SPEAKING` by the
-	 * server's `stf` response. Resolving therefore means the audio was
-	 * transmitted, not that it has played. `clearBuffer()` cancels an open turn
-	 * and stops consuming a live source; the call then resolves, not rejects.
+	 * The session is `ANALYZING` until the server's `stf` response answers the
+	 * turn, and `SPEAKING` while the server renders it. Resolving therefore means
+	 * the audio was transmitted, not that it has played. `clearBuffer()` cancels
+	 * an open turn and stops consuming a live source; the call then resolves, not
+	 * rejects.
 	 *
 	 * A Blob's container is detected from the audio bytes, so no format is passed.
 	 *
 	 * @param audio Audio clip or live PCM source to lip-sync.
-	 * @param message Optional text caption echoed on the server's `stf` response.
 	 * @returns Resolves once the audio has been transmitted.
 	 * @throws STFError When a clip cannot be decoded or the turn fails.
 	 * @throws TypeError When called with three arguments, the removed 1.x
 	 *   `(audio, format, message)` form.
 	 */
+	processSTF(audio: StfAudioSource): Promise<void>;
+	/**
+	 * @deprecated `message` has no effect: it is not spoken, shown, or added to
+	 *   the chat log, and the server ignores it. Call `processSTF(audio)`. The
+	 *   parameter will be removed in the next major version.
+	 */
+	processSTF(audio: StfAudioSource, message?: string): Promise<void>;
 	async processSTF(audio: StfAudioSource, message: string = ''): Promise<void> {
-		// A 1.x (audio, format, message) call would otherwise have its format
-		// echoed back as the caption. Only the three-argument form is caught: a
-		// two-argument 1.x format is indistinguishable from a caption such as an
-		// LLM fragment that is exactly "mp3".
+		// Only the removed three-argument 1.x form is caught: a two-argument 1.x
+		// format is indistinguishable from a message such as an LLM fragment that
+		// is exactly "mp3".
 		if (arguments.length > 2) {
 			throw new TypeError(
-				'processSTF(audio, format, message) was removed in 2.0.0; call processSTF(audio, message). See "Migrating from 1.8.x".'
+				'processSTF(audio, format, message) was removed in 2.0.0; call processSTF(audio). See "Migrating from 1.8.x".'
 			);
 		}
 		if (!this.perso) {
@@ -707,7 +713,7 @@ export class Session {
 	 * Streams one finished PCM clip through a streaming STF turn.
 	 *
 	 * The caller holds the `ANALYZING` ref for this turn; a clean finish leaves
-	 * it for the server's `stf` response to promote, and a cancellation (barge-in
+	 * it for the server's `stf` response to release, and a cancellation (barge-in
 	 * via `clearBuffer`/`stopSession`) resolves quietly because the interruption
 	 * was requested, not suffered.
 	 */
@@ -739,7 +745,7 @@ export class Session {
 	 * The awaiting caller owns the `ANALYZING` state; the stream only releases
 	 * the slot (and runs the optional hook) when it reaches its terminal state.
 	 *
-	 * @param message Caption echoed on the server's `stf` response.
+	 * @param message Deprecated `processSTF()` argument; the server ignores it.
 	 * @param onFinish Extra hook run once, on the stream's terminal state.
 	 */
 	private openStfTurn(message: string, onFinish?: () => void): StfStream {
@@ -760,6 +766,7 @@ export class Session {
 
 		this.activeStfStream = stream;
 		stream.open();
+		this.turnSentSinceReset = true;
 
 		return stream;
 	}
@@ -1750,7 +1757,7 @@ export class Session {
 
 	/**
 	 * Cancels the TTS and STF work in flight, clears the remote speech buffer,
-	 * and resets all chat-state timers. Calls already in flight stay cancelled;
+	 * and resets the chat states to idle. Calls already in flight stay cancelled;
 	 * calls made afterwards speak as usual. A `processLLM()` stream keeps going:
 	 * abort the `signal` passed to it.
 	 */
@@ -1781,11 +1788,6 @@ export class Session {
 		this.cancelActiveStfStream();
 		for (const cancelCall of this.callCancels) {
 			cancelCall();
-		}
-
-		if (this.lastStfTimeoutHandle !== null) {
-			clearTimeout(this.lastStfTimeoutHandle);
-			this.lastStfTimeoutHandle = null;
 		}
 
 		this.resetChatState();
@@ -1954,6 +1956,7 @@ export class Session {
 		this.setChatState(ChatState.ANALYZING);
 		try {
 			this.perso.ttstf(filteredMessage);
+			this.turnSentSinceReset = true;
 			return 'sent';
 		} catch (error) {
 			// A frame that never left cannot be answered, so the `stf` response that
@@ -2062,6 +2065,7 @@ export class Session {
 
 	private resetChatState() {
 		this.chatStateEpoch++;
+		this.turnSentSinceReset = false;
 		this.chatStateMap = new Map([
 			[ChatState.RECORDING, 0],
 			[ChatState.LLM, 0],

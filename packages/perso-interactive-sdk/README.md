@@ -214,26 +214,40 @@ session.subscribeChatLog((chatLog) => {
 
 Full pipeline with individual step control. Use this when you need to handle each stage (LLM response, TTS audio, avatar animation) separately.
 
+Speak the reply one sentence at a time while the LLM is still streaming. Do not wait for the `finish` chunk and speak the whole reply in one call: nothing is heard until the whole paragraph has been synthesized.
+
 ```typescript
+// Splits finished sentences off `text`; the unfinished tail is kept for later.
+// Japanese and Chinese end marks need no space after them, and a line break
+// ends a sentence too, so list items without end marks are not run together.
+// A number that starts a line (a list item such as `1. `) stays with its item.
+function takeSentences(text: string): { sentences: string[]; rest: string } {
+  const parts = text.split(/(?<=[.?!])(?<!(?:^|\n)\s*\d+\.)\s+|(?<=[。？！])(?![。？！])\s*|\s*\n\s*/);
+  const rest = parts.pop() ?? "";
+  return { sentences: parts, rest };
+}
+
 try {
-  // 1. Get LLM response — failures arrive as `error` chunks, not via setErrorHandler
-  const llmGenerator = session.processLLM({ message: "Hello!" });
-  let llmResponse = "";
-  for await (const chunk of llmGenerator) {
+  // 1. Stream the LLM response — failures arrive as `error` chunks, not via setErrorHandler
+  let queued = 0; // characters of the reply already spoken
+  for await (const chunk of session.processLLM({ message: "Hello!" })) {
     if (chunk.type === "error") throw chunk.error;
-    if (chunk.type === "message" && chunk.finish) {
-      llmResponse = chunk.message;
+    if (chunk.type !== "message") continue;
+    const pending = chunk.message.slice(queued);
+    const { sentences, rest } = chunk.finish
+      ? { sentences: [pending], rest: "" }
+      : takeSentences(pending);
+    queued = chunk.message.length - rest.length;
+
+    for (const sentence of sentences) {
+      if (sentence.trim().length === 0) continue;
+      // 2. Convert one sentence to speech (a TTS failure resolves `undefined` and goes to setErrorHandler)
+      const audioBlob = await session.processTTS(sentence);
+      // 3. Animate avatar with audio — decoded locally and streamed to the server,
+      //    so the avatar starts speaking before the whole clip has been transmitted.
+      //    Rejects with an STFError on failure.
+      if (audioBlob) await session.processSTF(audioBlob);
     }
-  }
-
-  // 2. Convert text to speech (a TTS failure resolves `undefined` and goes to setErrorHandler)
-  const audioBlob = await session.processTTS(llmResponse);
-
-  // 3. Animate avatar with audio — decoded locally and streamed to the server,
-  //    so the avatar starts speaking before the whole clip has been transmitted.
-  //    Rejects with an STFError on failure.
-  if (audioBlob) {
-    await session.processSTF(audioBlob, llmResponse);
   }
 } catch (error) {
   console.error("Chat turn failed:", error);
@@ -361,13 +375,21 @@ for await (const event of stt) {
 const stt = session.startRealtimeSTT({ language: 'ko' });
 endButton.onclick = () => stt.stop();
 for await (const event of stt) {
-  if (event.type === 'utterance') {
-    const message = event.text.trim();
-    if (message.length === 0) continue; // processLLM() throws on ''
-    for await (const chunk of session.processLLM({ message })) {
-      if (chunk.type === 'error') { console.error('LLM error:', chunk.error); break; }
-      if (chunk.type === 'message' && chunk.finish) session.processTTSTF(chunk.message);
+  if (event.type !== 'utterance') continue;
+  const message = event.text.trim();
+  if (message.length === 0) continue; // processLLM() throws on ''
+  let queued = 0; // one sentence per call, with takeSentences() from the chat example
+  for await (const chunk of session.processLLM({ message })) {
+    if (chunk.type === 'error') { console.error('LLM error:', chunk.error); break; }
+    if (chunk.type !== 'message') continue;
+    const pending = chunk.message.slice(queued);
+    const { sentences, rest } = chunk.finish
+      ? { sentences: [pending], rest: '' }
+      : takeSentences(pending);
+    for (const sentence of sentences) {
+      if (sentence.trim().length > 0) session.processTTSTF(sentence);
     }
+    queued = chunk.message.length - rest.length;
   }
 }
 ```
@@ -409,26 +431,28 @@ session.processTTSTF("Welcome! How can I help you today?");
 
 ```typescript
 // A finished clip — any container the browser can decode
-await session.processSTF(audioBlob, "Hello");
+await session.processSTF(audioBlob);
 
 // Audio still being produced — a streaming TTS, a microphone, a synthesizer.
 // Chunks must already be mono 24 kHz (Float32 in [-1, 1] or s16le bytes).
 async function* chunks(): AsyncGenerator<Float32Array> {
   for await (const chunk of vendorTts.stream(text)) yield chunk;  // turn opens here
 }                                                                 // source ends -> turn ends
-await session.processSTF(chunks(), text);
+await session.processSTF(chunks());
 
 // Stop mid-speech (also stops consuming a live source)
 await session.clearBuffer();
 ```
 
-Resolving means the audio was **transmitted**, not played — playback is reported by the server's `stf` response, which drives `ChatState.SPEAKING`. Overlapping calls are serialized, one turn at a time.
+Resolving means the audio was **transmitted**, not played — follow playback through `ChatState.SPEAKING`. Overlapping calls are serialized, one turn at a time.
 
-A server that rejects the turn (`error` frame) never sends that `stf` response. The SDK gives the turn's `ANALYZING` state back, cancels the stream, and reports an `STFError` with `code: 'server_rejected'` through `setErrorHandler` — one per rejected turn. A server without streaming STF rejects `stf-streaming-start` with `unknown_command`, so **watch for this error if the avatar stays silent**.
+Pass only the audio. The optional second argument, `message`, is deprecated since 2.0.1 and has no effect: it is not spoken, shown, or added to the chat log. Existing `processSTF(audio, message)` calls keep working until the argument is removed in the next major version. The 1.x three-argument form, `processSTF(audio, format, message)`, does not: it rejects with a `TypeError`.
+
+A server that rejects the turn (`error` frame) never answers it. The SDK gives the turn's `ANALYZING` state back, cancels the stream, and reports an `STFError` with `code: 'server_rejected'` through `setErrorHandler` — one per rejected turn. A server without streaming STF rejects `stf-streaming-start` with `unknown_command`, so **watch for this error if the avatar stays silent**.
 
 Because the audio comes from your side, this path works on a session created **without a TTS** — leave `tts_type` out of `createSessionId`. Only the server-synthesized path (`processTTSTF`) requires one.
 
-An always-on microphone needs one extra decision: because the frames carry no timestamps, a mute has to end the turn (or be filled with silence), otherwise the server concatenates across the gap and the avatar falls behind. See [How audio reaches the avatar (STF)](https://github.com/perso-ai/perso-interactive-sdk-web/blob/master/core/api-docs.md#how-audio-reaches-the-avatar-stf) for the full guidance.
+An always-on microphone needs one extra decision: a mute has to end the turn, otherwise every later `processSTF` call waits behind the open turn. See [How audio reaches the avatar (STF)](https://github.com/perso-ai/perso-interactive-sdk-web/blob/master/core/api-docs.md#how-audio-reaches-the-avatar-stf) for the full guidance.
 
 ```typescript
 // Stop session
@@ -642,7 +666,7 @@ Type-only exports: `Chat`, `LLMStreamChunk`, `ProcessLLMOptions`,
 | `processTTSTF(message)`             | Speak a message without LLM. The text goes to the server; TTS and lip-sync are server-side |
 | `processTTS(message, options?)`     | Generate TTS audio (`Promise<Blob \| undefined>`; `undefined` if the message is empty, the request failed — see `setErrorHandler` — the turn was interrupted by `clearBuffer()`/`stopSession()`, or the session is closed). Options: `resample`, `locale`, `output_format` (a `TTSOutputFormat`). A streamable voice returns an `audio/wav` Blob (24 kHz, or 16 kHz with `resample: true`) for `pcm`/`pcm_24000` or no `output_format`; any other format on it fails with a `TTSError`. Any other voice returns the requested format (MP3 by default); `pcm*` arrives headerless there, so ask for `wav*`/`mp3*` |
 | `processStreamingTTS(message, options?)` | Stream TTS audio as PCM chunks, playable from the first chunk. Options: `locale`, `output_format`. Rejects with `TTSNotStreamableError` unless the session's TTS type reports `streamable: true` |
-| `processSTF(audio, message?)` | Lip-sync audio. A `Blob` clip is decoded locally and streamed; a live source (`ReadableStream`/`AsyncIterable` of mono 24 kHz PCM chunks) streams as it produces and the turn closes when the source ends. |
+| `processSTF(audio)` | Lip-sync audio. A `Blob` clip is decoded locally and streamed; a live source (`ReadableStream`/`AsyncIterable` of mono 24 kHz PCM chunks) streams as it produces and the turn closes when the source ends. The second argument, `message`, is deprecated since 2.0.1 and has no effect |
 | `startProcessSTT(timeoutOrOptions?)` | Start recording voice for STT on a `NON_STREAMING` session. Object form: `{ timeout?, language? }`. Rejects with `STTError` `code: 'mode_unsupported'` on a `STREAMING` session |
 | `stopProcessSTT(language?)`         | Stop recording and get text. `language` overrides the default set in `startProcessSTT()` |
 | `startRealtimeSTT(options?)`        | Start one realtime STT cycle on a `STREAMING` session; returns a `for await` stream of `started` / `partial` / `utterance` / `finished`, ended by `stop()`. On a `NON_STREAMING` session the loop throws `STTError` `code: 'mode_unsupported'` |

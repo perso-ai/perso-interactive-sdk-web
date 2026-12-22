@@ -20,11 +20,12 @@
  * TTS and TTSTF both need one.
  *
  * Key method:
- *   - session.processSTF(audio, message?)
+ *   - session.processSTF(audio)
  *       audio:   a finished Blob, or a live source (ReadableStream /
  *                AsyncIterable) of mono 24 kHz PCM chunks
- *       message: optional caption echoed on the server's `stf` response
  *       returns: resolves when the audio has been TRANSMITTED, not played
+ *     The optional second argument, `message`, is deprecated since 2.0.1 and
+ *     has no effect; it will be removed in the next major version.
  */
 
 import {
@@ -47,10 +48,9 @@ import {
  *
  * @param session - The created Session object
  * @param audioFile - Audio file (Blob or File)
- * @param message - (Optional) Caption echoed on the server's stf response
  */
-async function example_stf_finishedClip(session: Session, audioFile: Blob, message: string) {
-	await session.processSTF(audioFile, message);
+async function example_stf_finishedClip(session: Session, audioFile: Blob) {
+	await session.processSTF(audioFile);
 	// Resolved = transmitted. The avatar is likely still speaking; watch
 	// ChatState.SPEAKING for playback.
 }
@@ -64,7 +64,7 @@ async function example_stf_finishedClip(session: Session, audioFile: Blob, messa
  */
 async function example_stf_clipsInOrder(session: Session, clips: Blob[]) {
 	for (const clip of clips) {
-		await session.processSTF(clip, '');
+		await session.processSTF(clip);
 	}
 }
 
@@ -105,7 +105,7 @@ async function example_stf_liveSource(
 	});
 
 	try {
-		await session.processSTF(chunks(), 'Avatar speaks as audio arrives.');
+		await session.processSTF(chunks());
 	} catch (error) {
 		// The source failing mid-utterance rejects here; audio already delivered
 		// still plays. Local faults reject too, as STFError with a code:
@@ -137,7 +137,7 @@ async function example_stf_fetchStream(session: Session, url: string, text: stri
 	});
 	if (!response.body) throw new Error('No response body');
 
-	await session.processSTF(response.body, text);
+	await session.processSTF(response.body);
 }
 
 /**
@@ -156,7 +156,7 @@ async function example_stf_clipsAsOneTurn(session: Session, clips: Blob[]) {
 		}
 	}
 
-	await session.processSTF(joined(), '');
+	await session.processSTF(joined());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -165,16 +165,14 @@ async function example_stf_clipsAsOneTurn(session: Session, clips: Blob[]) {
 
 /**
  * A microphone never ends on its own, so the application decides where turns
- * end — and that decision matters because the frames carry no timestamps. The
- * server concatenates whatever PCM it receives, so a pause that is not present
- * in the audio does not exist for it.
+ * end.
  *
  * The recommended shape: one turn per unmuted span. Muting ends the source,
  * which ends the turn, so every span starts a fresh timeline.
  *
- * Feeding an open turn nothing while muted instead makes the avatar fall
- * behind by the total muted time, and the session's state settles to idle so
- * later `stf` responses are ignored (SPEAKING stops being reported).
+ * Do not leave the turn open and simply stop feeding it while muted. End the
+ * turn instead: every later processSTF() call waits in the queue behind a turn
+ * that never closes.
  */
 function example_stf_alwaysOnMic(session: Session, micStream: MediaStream, workletUrl: string) {
 	let controller: ReadableStreamDefaultController<Float32Array> | null = null;
@@ -233,8 +231,10 @@ function example_stf_alwaysOnMic(session: Session, micStream: MediaStream, workl
  * Tracks ChatState changes during STF processing.
  *
  * STF ChatState flow:
- *   1. ANALYZING — the turn is open and audio is being transmitted
- *   2. SPEAKING  — the server's `stf` response landed; the avatar is speaking
+ *   1. ANALYZING — the turn is being prepared or has been sent, and the server
+ *                  has not answered it yet
+ *   2. SPEAKING  — the server is rendering the speech, about half a second
+ *                  ahead of the audio you hear
  *   3. (Empty Set) — speech complete, idle state
  */
 function example_stf_chatStates(session: Session) {

@@ -23,7 +23,7 @@ const repoRoot = resolve(docsRoot, '..', '..');
 
 export const versions: DocsVersion[] = [
 	{
-		label: 'v2.0.0 (latest)',
+		label: 'v2.0.1 (latest)',
 		base: '',
 		apiDocsPath: resolve(repoRoot, 'core/api-docs.md'),
 		isLatest: true,

@@ -1073,8 +1073,8 @@ for await (const chunk of session.processLLM({
     console.log('Streaming:', chunk.message);
     if (chunk.finish) {
       console.log('Complete response:', chunk.message);
-      // Optionally trigger avatar speech, unless abort() cut the reply short
-      if (!controller.signal.aborted) session.processTTSTF(chunk.message);
+      // To make the avatar speak, send each finished sentence while the reply
+      // streams rather than this whole text (see processTTSTF()).
     }
   } else if (chunk.type === 'tool_call') {
     console.log('Tool called:', chunk.tool_calls);
@@ -1214,6 +1214,43 @@ visible to `getMessageHistory()` and is not used as context by `processLLM()`.
 
 While the AI avatar is preparing a response, ChatState.ANALYZING is set in 'Chat states'.
 When speaking begins, ChatState.SPEAKING is set in 'Chat states'.
+
+**Send one sentence per call.** When the text is a `processLLM()` reply, send each finished
+sentence while the reply is still streaming; do not wait for the `finish` chunk and send the whole
+reply in one call. Nothing is spoken until the whole paragraph has been synthesized, and a long
+paragraph can stop partway on some voices. The server speaks the calls in order, so the sentences
+play back to back. The same applies when you speak through `processTTS()` → `processSTF()`. Each
+`processTTSTF()` call adds its own chat-log entry, so the reply shows there as one entry per
+sentence. `processSTF()` adds none, so on that path show the reply in your own UI.
+
+```typescript
+// Splits finished sentences off `text`; the unfinished tail is kept for later.
+// Japanese and Chinese end marks need no space after them, and a line break
+// ends a sentence too, so list items without end marks are not run together.
+// A number that starts a line (a list item such as `1. `) stays with its item.
+function takeSentences(text: string): { sentences: string[]; rest: string } {
+  const parts = text.split(/(?<=[.?!])(?<!(?:^|\n)\s*\d+\.)\s+|(?<=[。？！])(?![。？！])\s*|\s*\n\s*/);
+  const rest = parts.pop() ?? '';
+  return { sentences: parts, rest };
+}
+
+// Speaks a processLLM() reply one sentence at a time while it streams.
+async function speakReply(session: Session, message: string, signal?: AbortSignal) {
+  let queued = 0; // characters of the reply already sent
+  for await (const chunk of session.processLLM({ message, signal })) {
+    if (chunk.type === 'error') throw chunk.error;
+    if (chunk.type !== 'message' || signal?.aborted) continue;
+    const pending = chunk.message.slice(queued);
+    const { sentences, rest } = chunk.finish
+      ? { sentences: [pending], rest: '' }
+      : takeSentences(pending);
+    for (const sentence of sentences) {
+      if (sentence.trim().length > 0) session.processTTSTF(sentence);
+    }
+    queued = chunk.message.length - rest.length;
+  }
+}
+```
 
 ### Generate TTS audio from text
 
@@ -1369,6 +1406,8 @@ The two paths also differ in session setup. Because `processSTF` sends client-pr
 ### Send audio to STF pipeline
 
 ```typescript
+function processSTF(audio: StfAudioSource): Promise<void>;
+/** @deprecated `message` has no effect. Call processSTF(audio). */
 function processSTF(audio: StfAudioSource, message?: string): Promise<void>;
 
 type StfPcmChunk = Float32Array | Int16Array | Uint8Array | ArrayBuffer;
@@ -1378,7 +1417,9 @@ type StfAudioSource = Blob | ReadableStream<StfPcmChunk> | AsyncIterable<StfPcmC
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `audio` | Yes | A finished clip (`Blob` — any container the browser can decode; WAV is parsed directly, everything else goes through `decodeAudioData`), or a live source (`ReadableStream` / `AsyncIterable` of PCM chunks) whose own end closes the turn. |
-| `message` | No | Optional text caption echoed on the server's `stf` response. Defaults to an empty string. |
+| `message` | No | **Deprecated since 2.0.1**, to be removed in the next major version. It has no effect: it is not spoken, shown, or added to the chat log, and the server ignores it. Drop the argument. |
+
+> **`message` is deprecated since 2.0.1.** Call `processSTF(audio)`. Existing `processSTF(audio, message)` calls keep working with no change in behavior until the argument is removed in the next major version. To show the text on screen, render it in your own UI.
 
 Sends audio to the STF (Speech-To-Face) pipeline. The audio streams to the server, which begins
 lip-syncing before it has finished arriving. Callers never choose a transport — streaming is how
@@ -1394,8 +1435,8 @@ waits for the first to finish instead of failing.
 
 This method requires an active WebRTC connection (STF mode).
 
-**Returns:** `Promise<void>` — resolves once the audio has been *transmitted*, not played. Playback
-is reported by the server's `stf` response, which drives the `SPEAKING` state.
+**Returns:** `Promise<void>` — resolves once the audio has been *transmitted*, not played. Follow
+playback through the `SPEAKING` state.
 
 **Throws:**
 - `Error("processSTF requires WebRTC (STF mode)")` if the session has no active WebRTC connection
@@ -1415,19 +1456,21 @@ interruption that was asked for is not a failure.
 plays, and an `STFError` with `code: 'server_rejected'` is reported to `setErrorHandler()`. The most
 common cause is a server that does not implement streaming STF; that error is the only signal of it.
 
-**ChatState transitions:** ANALYZING → SPEAKING
+**ChatState transitions:** ANALYZING → SPEAKING. `ANALYZING` ends once the server answers the
+turn: about when speech starts for a `Blob`, but only after the source ends for a live source,
+so both states are on while a live source is still feeding.
 
 **Example usage:**
 
 ```typescript
 // Finished clip — any decodable container
 const audioBlob = new Blob([audioData], { type: 'audio/wav' });
-await session.processSTF(audioBlob, 'Hello');
+await session.processSTF(audioBlob);
 
 // TTS output works the same way:
 const ttsBlob = await session.processTTS('Hello');
 if (ttsBlob) {
-  await session.processSTF(ttsBlob, 'Hello');
+  await session.processSTF(ttsBlob);
 }
 
 // Live source — audio still being produced (external streaming TTS, mic, ...)
@@ -1436,11 +1479,11 @@ async function* livePcm(): AsyncIterable<Float32Array> {
     yield chunk; // mono 24 kHz Float32
   }
 }
-await session.processSTF(livePcm(), 'Hello'); // turn opens at the first chunk
+await session.processSTF(livePcm()); // turn opens at the first chunk
 
 // A fetch body of raw PCM is already a valid live source:
 const res = await fetch(url, { method: 'POST', body: JSON.stringify({ text, format: 'pcm_24000' }) });
-await session.processSTF(res.body!, text);
+await session.processSTF(res.body!);
 ```
 
 **Which one to pass**
@@ -1463,7 +1506,7 @@ sample-rate metadata, so the SDK cannot verify or resample them per chunk. The r
 
 ### Feeding an always-on microphone
 
-A microphone never ends on its own, so the application decides where turns end — and that decision matters because **the frames carry no timestamps**. The server simply concatenates the PCM it receives, so a pause that is not represented in the audio does not exist for it.
+A microphone never ends on its own, so the application decides where turns end.
 
 The recommended structure is **one turn per speech segment**: a mute ends the turn, and each segment starts a fresh timeline.
 
@@ -1488,7 +1531,7 @@ function onMute() {
 }
 ```
 
-Do **not** just stop enqueuing chunks while leaving the turn open during a mute. Because the audio carries no timestamps, the server concatenates across the gap and the avatar falls behind by the muted duration, later `stf` responses can be dropped (the avatar speaks but `SPEAKING` is not reported), and every later `processSTF` call waits in the queue behind the turn that never closed.
+Do **not** just stop enqueuing chunks while leaving the turn open during a mute. End the turn instead: every later `processSTF` call waits in the queue behind a turn that never closes.
 
 Two more things to watch:
 
@@ -1501,7 +1544,7 @@ Two more things to watch:
 function clearBuffer(): Promise<void>;
 ```
 
-You can stop the AI avatar's response. If called before speech starts, the pending speech will not begin. If speech has already started, it will stop after the current sentence finishes.
+You can stop the AI avatar's response. If called before speech starts, the pending speech will not begin. If speech has already started, it stops within a fraction of a second.
 
 This is the barge-in call. Beyond the server-side speech buffer it cancels everything the SDK is driving on the caller's behalf:
 
@@ -1666,13 +1709,9 @@ try {
   console.log('Transcribed:', text);
 
   if (text.trim().length > 0) {
-    // Drive the pipeline yourself
-    for await (const chunk of session.processLLM({ message: text.trim() })) {
-      if (chunk.type === 'error') throw chunk.error;
-      if (chunk.type === 'message' && chunk.finish) {
-        session.processTTSTF(chunk.message);
-      }
-    }
+    // Drive the pipeline yourself: speakReply() (see processTTSTF()) speaks the
+    // reply one sentence at a time and throws the LLM's error.
+    await speakReply(session, text.trim());
   }
 } catch (error) {
   if (error instanceof STTError) {
@@ -1807,10 +1846,8 @@ for await (const event of stt) {
   if (event.type === 'utterance') {
     const message = event.text.trim();
     if (message.length === 0) continue; // processLLM() throws on ''
-    for await (const chunk of session.processLLM({ message })) {
-      if (chunk.type === 'error') { console.error('LLM error:', chunk.error); break; }
-      if (chunk.type === 'message' && chunk.finish) session.processTTSTF(chunk.message);
-    }
+    // speakReply() (see processTTSTF()) speaks the reply one sentence at a time
+    await speakReply(session, message).catch((error) => console.error('LLM error:', error));
   }
 }
 ```
@@ -2053,8 +2090,8 @@ These values represent the conversation state.
 |-------|-------------|
 | `RECORDING` | An STT recording (`startProcessSTT()`) or a `startRealtimeSTT()` cycle is open. |
 | `LLM` | The LLM is generating a response to the user's message. |
-| `ANALYZING` | A `processSTF()` or `processTTSTF()` turn has been sent and the avatar has not started speaking yet. |
-| `SPEAKING` | The AI avatar is speaking. |
+| `ANALYZING` | A `processSTF()` or `processTTSTF()` turn is being prepared or has been sent, and the server has not answered it yet. It can overlap `SPEAKING`: a live `processSTF()` source keeps it on until the source ends. |
+| `SPEAKING` | The AI avatar is speaking. It follows the server's rendering, so it turns on and off about half a second before the audio you hear. |
 | `TTS` | `processTTS()` is generating audio from text, or a `processStreamingTTS()` stream is still open — the state is held until that stream is drained, cancelled, or fails. |
 
 ## ChatTool
@@ -2878,7 +2915,7 @@ TypeScript reports every removed member at compile time. Plain JavaScript does n
 
 | What you used | What to do |
 |---------------|------------|
-| `session.processChat(message)` | Removed. Run `processLLM()`, then speak the reply with `processTTS()` → `processSTF()`, or hand the final text to `processTTSTF()`. The behaviour differences are listed below the table |
+| `session.processChat(message)` | Removed. Run `processLLM()` and speak the reply one sentence at a time while it streams, with `processTTS()` → `processSTF()` or `processTTSTF()`. The behaviour differences are listed below the table |
 | `session.processCustomChat(message)` | Removed. Use `processTTSTF(message)`. Unlike `processCustomChat()`, it also adds the message to the chat log as an assistant entry; if your UI already shows that line, drop your own copy. Neither call adds the text to the LLM history |
 | `session.processTTSTF(message)` | Still available, but it no longer adds the text to the LLM history: later `processLLM()` turns and `getMessageHistory()` do not see it. In 1.8 it was part of the history `processChat()` sent. Put fixed lines such as a greeting in the prompt instead |
 | `createSession()` with the `enableVoiceChat` flag (legacy voice chat mode) | Removed; the old call now rejects with a `TypeError`. Use the object form `createSession({ sessionId, width, height, clientTools })` and capture speech with `startProcessSTT()` / `stopProcessSTT()` or `startRealtimeSTT()` (see [STT interaction modes](#stt-interaction-modes)). In 1.8 the SDK answered each utterance recorded between `startVoiceChat()` and `stopVoiceChat()` by running `processChat()` itself; 2.0.0 never answers for you. The closest substitute is press-to-talk with `startProcessSTT()` / `stopProcessSTT()`, answering the transcript with your own turn (Recipe 5 in the Pipelines guide on the documentation site). For hands-free conversation, use `startRealtimeSTT()` on a `STREAMING` STT type with end-of-turn detection (Recipe 6). `clientTools` is optional; a value that is not an array rejects with a `TypeError` |
@@ -2886,7 +2923,7 @@ TypeScript reports every removed member at compile time. Plain JavaScript does n
 | `session.getLocalStream()` | Removed with legacy voice chat mode, with no replacement. The SDK opens and closes the microphone itself while an STT call records; for a level meter or your own recording, call `getUserMedia()` yourself |
 | `session.setSttResultCallback()` | Removed. Take the transcript from `stopProcessSTT()`'s return value, or iterate `startRealtimeSTT()` |
 | `makeTTS()` / `MakeTTSOptions` | Removed. In the browser, use [`session.processTTS()`](#generate-tts-audio-from-text). It resolves a `Blob` (or `undefined`) instead of `{ audio: base64, locale, normalized_text }`, and a failure resolves `undefined` with a `TTSError` sent to `setErrorHandler()` instead of rejecting. Arguments map as `makeTTS({ text, locale, output_format })` → `session.processTTS(text, { locale, output_format })`. On a streamable voice only `pcm` / `pcm_24000` (or no `output_format`) is accepted and the result is WAV (see the `output_format` row below). The resolved `locale` and `normalized_text` are not available; for base64, read the `Blob` with `FileReader.readAsDataURL()`. There is no server-side replacement |
-| `session.processSTF(audio, format, message)` | The ignored `format` argument is removed: call `processSTF(audio, message)`. A three-argument call, `undefined` format included, now rejects with a `TypeError`. A two-argument `processSTF(audio, format)` call keeps working but sends the format string as the caption; drop the argument |
+| `session.processSTF(audio, format, message)` | The ignored `format` argument is removed, and `message` is deprecated because it has no effect: call `processSTF(audio)`. A three-argument call, `undefined` format included, now rejects with a `TypeError`. A two-argument `processSTF(audio, format)` call keeps working, but the argument is read as the deprecated `message`; drop it |
 | `AIHumanModelFile` | Removed. Use `ModelFile`; the shape is identical |
 | `session.sessionId` / `session.perso` and the other constructor properties | Private in TypeScript (still reachable from JavaScript, but unsupported). Use `getSessionId()` and the `Session` methods instead of the WebRTC controller |
 | `session.clientTools` | No longer stored on the session. Pass tools to `createSession()`, or per turn in `processLLM({ tools })` |
@@ -2910,9 +2947,9 @@ What changes for `processChat()` callers:
 - **LLM history**: `processLLM()` remembers only its own turns. Text spoken with `processTTSTF()`, such as a greeting, is no longer part of what the LLM sees. Put fixed lines in the prompt instead. In 1.8 `processChat()` kept a separate history that `getMessageHistory()` did not return and `processLLM()` did not see; now your `processLLM()` turns are that history, so `getMessageHistory()` lists them and every `processLLM()` call shares the same context.
 - **Errors**: LLM failures arrive as `error` chunks from `processLLM()`, not through `setErrorHandler()`. `processChat()` never rejected; `processSTF()` does (`STFError`, and an `Error` on a session created without WebRTC), so wrap the turn in `try/catch`.
 - **Empty input**: `processChat('')` did nothing. `processLLM({ message: '' })` throws, and whitespace is sent as is, so trim and check the input first.
-- **Chat states**: `processChat()` kept `LLM` and then `ANALYZING` on for the whole turn. The new path adds a `TTS` state and leaves the set empty between steps (`LLM`, empty, `TTS`, empty, `ANALYZING`, `SPEAKING`), and `stopProcessSTT()`, unlike `stopVoiceChat()`, does not turn on `ANALYZING` while the transcript is pending. A UI that re-enables input when the set is empty should track its own "turn in progress" flag instead.
+- **Chat states**: `processChat()` kept `LLM` and then `ANALYZING` on for the whole turn. The new path adds a `TTS` state, and when each sentence is spoken as it arrives the states overlap: `LLM` stays on until the reply ends while `TTS`, `ANALYZING` and `SPEAKING` come and go for each sentence. The set can also be empty for a moment between steps, and `stopProcessSTT()`, unlike `stopVoiceChat()`, does not turn on `ANALYZING` while the transcript is pending. A UI that re-enables input when the set is empty should track its own "turn in progress" flag instead.
 - **Cancel**: `clearBuffer()` does not stop `processLLM()`, which keeps generating and still adds the unheard reply to the LLM history. Pass a `signal` and abort it as well. Create a new `AbortController` for every turn: an already-aborted signal makes every later `processLLM()` call end at once with no chunks.
-- **Early speech**: `processChat()` started speaking while the reply was still streaming. For the same early start, collect the growing `message`, speak each finished sentence with `processTTS()` → `processSTF()`, and pass the same `signal` (Recipe 1 in the Pipelines guide on the documentation site). Do not speak each `chunks` entry: they are raw stream fragments, and `processTTS()` adds a period to text that does not end with `.`, `?` or `!`, so the avatar would pause after every fragment. Do not hand them to `processTTSTF()` either: each call adds its own chat-log entry and is spoken as a separate utterance.
+- **Early speech**: `processChat()` started speaking while the reply was still streaming. For the same early start, collect the growing `message` and speak each finished sentence with `processTTS()` → `processSTF()` (Recipe 1 in the Pipelines guide on the documentation site) or `processTTSTF()` (see [AI avatar speaks the 'message'](#ai-avatar-speaks-the-message)), and pass the same `signal`. Do not speak each `chunks` entry: they are raw stream fragments, and `processTTS()` adds a period to text that does not end with `.`, `?` or `!`, so the avatar would pause after every fragment. Each `processTTSTF()` call adds its own chat-log entry, so the reply shows there as one entry per sentence.
 - **Echo**: dropping utterances that echo the avatar covers only speech sent with `processTTSTF()`, and only under end-of-turn detection (see [Realtime STT event stream](#realtime-stt-event-stream)). On the `processTTS()` → `processSTF()` path, rely on the browser's echo cancellation or headphones.
 - **Client tools**: a tool that throws now sends `{ error: <message> }` to the LLM instead of `{ result: 'error!' }`, and a turn whose 10th tool round still needs a follow-up LLM call ends with an `LLMError` `error` chunk instead of a reply.
 
@@ -2929,18 +2966,24 @@ let turn: AbortController | null = null;
 async function chat(text: string) {
   const message = text.trim();
   if (message.length === 0) return; // processLLM() throws on ''
-  turn?.abort(); // a new turn replaces the one in flight
+  turn?.abort(); // stops the previous reply; sentences already sent still play
   const current = new AbortController();
   turn = current;
   try {
-    let reply = '';
+    let queued = 0; // speak one sentence at a time (takeSentences(): see processTTSTF())
     for await (const chunk of session.processLLM({ message, signal: current.signal })) {
       if (chunk.type === 'error') throw chunk.error; // no longer reported to setErrorHandler()
-      if (chunk.type === 'message' && chunk.finish) reply = chunk.message;
-    }
-    if (reply && !current.signal.aborted) {
-      const audio = await session.processTTS(reply); // TTS failures go to setErrorHandler()
-      if (audio) await session.processSTF(audio, reply); // rejects on STF failure
+      if (chunk.type !== 'message' || current.signal.aborted) continue;
+      const pending = chunk.message.slice(queued);
+      const { sentences, rest } = chunk.finish
+        ? { sentences: [pending], rest: '' }
+        : takeSentences(pending);
+      queued = chunk.message.length - rest.length;
+      for (const sentence of sentences) {
+        if (sentence.trim().length === 0 || current.signal.aborted) continue;
+        const audio = await session.processTTS(sentence); // TTS failures go to setErrorHandler()
+        if (audio && !current.signal.aborted) await session.processSTF(audio); // rejects on STF failure
+      }
     }
   } catch (error) {
     console.error('Chat turn failed:', error);
@@ -3052,6 +3095,6 @@ const fileRef = await session.processSTF(blob, 'wav', text);
 // 1.7.x – 1.8.x: drop the return value
 await session.processSTF(blob, undefined, text);
 
-// 2.0.0: drop the format argument too (the three-argument call above now throws)
-await session.processSTF(blob, text);
+// 2.0.0: pass only the audio (the three-argument call above now throws)
+await session.processSTF(blob);
 ```

@@ -316,7 +316,7 @@ export class Perso extends EventTarget {
 	 * the end of it. Send the audio with `stfStreamingData()` and close the turn
 	 * with `stfStreamingEnd()`.
 	 *
-	 * @param message Optional caption echoed back on the server's `stf` response.
+	 * @param message Sent with the frame, but the server ignores it.
 	 */
 	stfStreamingStart(message: string = '') {
 		this.sendMessage('stf-streaming-start', {
@@ -478,19 +478,23 @@ function filterVideoCodecs(
 	return [...primary, ...auxiliary];
 }
 
-export interface STFMessage {
-	message: string;
-	duration: number;
+/**
+ * The server's render queue: `rendering` once it starts speech, held while more
+ * is queued, and `idle` once the queue is empty or a `clear-buffer` emptied it.
+ * Not sent on connect, so the queue starts out idle.
+ */
+export interface RenderStateMessage {
+	state: 'rendering' | 'idle';
 }
 
 /**
- * A command the server refused, echoed back with the `type` it refused.
+ * A control-channel command the server refused.
  *
- * Sent for any control-channel command the server cannot serve — an unknown
- * one (`unknown_command`, e.g. a server without streaming STF) as much as a
- * malformed one.
+ * Only `unknown_command` (e.g. a server without streaming STF) echoes the
+ * `type` it refused. A command that fails validation or decoding comes back
+ * as `exception` with no `type`, so it cannot be traced to a turn.
  */
 export interface ControlErrorMessage {
 	code: string;
-	type: string;
+	type?: string;
 }

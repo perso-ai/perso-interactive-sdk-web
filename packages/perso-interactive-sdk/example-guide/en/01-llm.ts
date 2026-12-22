@@ -148,9 +148,9 @@ async function example_processLLM(session: Session) {
 
 	// ── 2) Use the Response ─────────────────────────────────────────────
 
-	// Use fullResponse freely — pass it to TTS, display on screen, etc.
-	// e.g., session.processTTS(fullResponse)  → Convert to speech
-	// e.g., session.processSTF(audioBlob, fullResponse)  → Avatar lip-sync
+	// Use fullResponse freely — display it on screen, store it, etc.
+	// To make the avatar speak, do not pass the whole reply to TTS at once:
+	// speak each sentence while the reply streams (see 05-pipeline.ts).
 
 	return fullResponse;
 }

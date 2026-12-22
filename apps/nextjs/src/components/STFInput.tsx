@@ -86,7 +86,7 @@ export default function STFInput({ session, enableButton }: STFInputProps) {
 			setStfStatus('Processing...');
 			setIsProcessing(true);
 
-			await session.processSTF(selectedFile, '');
+			await session.processSTF(selectedFile);
 
 			setStfStatus('Completed');
 		} catch (error) {
