@@ -1070,12 +1070,9 @@ for await (const chunk of session.processLLM({
   signal: controller.signal
 })) {
   if (chunk.type === 'message') {
-    console.log('Streaming:', chunk.message);
-    if (chunk.finish) {
-      console.log('Complete response:', chunk.message);
-      // To make the avatar speak, send each finished sentence while the reply
-      // streams rather than this whole text (see processTTSTF()).
-    }
+    console.log('Reply so far:', chunk.message);
+    // To make the avatar speak, send the new chunk.chunks entries here, one
+    // sentence per call (see processTTSTF()).
   } else if (chunk.type === 'tool_call') {
     console.log('Tool called:', chunk.tool_calls);
   } else if (chunk.type === 'tool_result') {
@@ -1215,39 +1212,30 @@ visible to `getMessageHistory()` and is not used as context by `processLLM()`.
 While the AI avatar is preparing a response, ChatState.ANALYZING is set in 'Chat states'.
 When speaking begins, ChatState.SPEAKING is set in 'Chat states'.
 
-**Send one sentence per call.** When the text is a `processLLM()` reply, send each finished
-sentence while the reply is still streaming; do not wait for the `finish` chunk and send the whole
-reply in one call. Nothing is spoken until the whole paragraph has been synthesized, and a long
-paragraph can stop partway on some voices. The server speaks the calls in order, so the sentences
-play back to back. The same applies when you speak through `processTTS()` → `processSTF()`. Each
-`processTTSTF()` call adds its own chat-log entry, so the reply shows there as one entry per
-sentence. `processSTF()` adds none, so on that path show the reply in your own UI.
+**Send one sentence per call.** When the text is a `processLLM()` reply, send each new
+[`chunks`](#llmstreamchunk) entry as it arrives: the server cuts the reply at sentence ends, so an
+entry is normally one sentence. Do not send the whole reply in one call: nothing is spoken until the
+whole paragraph has been synthesized, and a long paragraph can stop partway on some voices. The
+server speaks the calls in order, so the sentences play back to back. The same applies when you
+speak through `processTTS()` → `processSTF()`. Each `processTTSTF()` call adds its own chat-log
+entry, so the reply shows there as one entry per sentence. `processSTF()` adds none, so on that path
+show the reply in your own UI.
 
 ```typescript
-// Splits finished sentences off `text`; the unfinished tail is kept for later.
-// Japanese and Chinese end marks need no space after them, and a line break
-// ends a sentence too, so list items without end marks are not run together.
-// A number that starts a line (a list item such as `1. `) stays with its item.
-function takeSentences(text: string): { sentences: string[]; rest: string } {
-  const parts = text.split(/(?<=[.?!])(?<!(?:^|\n)\s*\d+\.)\s+|(?<=[。？！])(?![。？！])\s*|\s*\n\s*/);
-  const rest = parts.pop() ?? '';
-  return { sentences: parts, rest };
-}
+// Japanese and Chinese arrive as whole paragraphs, so cut those at their end marks too.
+const CJK_SENTENCE_END = /(?<=[。？！])(?![。？！])/;
 
 // Speaks a processLLM() reply one sentence at a time while it streams.
 async function speakReply(session: Session, message: string, signal?: AbortSignal) {
-  let queued = 0; // characters of the reply already sent
+  let spoken = 0; // `chunks` is cumulative: count the entries already sent
   for await (const chunk of session.processLLM({ message, signal })) {
     if (chunk.type === 'error') throw chunk.error;
     if (chunk.type !== 'message' || signal?.aborted) continue;
-    const pending = chunk.message.slice(queued);
-    const { sentences, rest } = chunk.finish
-      ? { sentences: [pending], rest: '' }
-      : takeSentences(pending);
+    const sentences = chunk.chunks.slice(spoken).flatMap((piece) => piece.split(CJK_SENTENCE_END));
+    spoken = chunk.chunks.length;
     for (const sentence of sentences) {
       if (sentence.trim().length > 0) session.processTTSTF(sentence);
     }
-    queued = chunk.message.length - rest.length;
   }
 }
 ```
@@ -2618,7 +2606,7 @@ type LLMStreamChunk =
 
 | Type | Description |
 |------|-------------|
-| `message` | Streaming text content. `chunks` contains all accumulated text pieces, `message` is the full concatenated text, `finish` indicates if this is the final chunk |
+| `message` | Streaming text content. `chunks` lists every piece of the reply received so far, not only the new ones: the server cuts the reply at sentence ends, so an entry is normally one sentence, sometimes a shorter phrase. To speak the reply while it streams, send the entries you have not sent yet (see [AI avatar speaks the 'message'](#ai-avatar-speaks-the-message)). `message` is the full concatenated text, `finish` indicates if this is the final chunk |
 | `tool_call` | LLM requested tool execution. `tool_calls` contains the tool invocations — OpenAI-style `{ id, type, function: { name, arguments } }` objects on the wire, but typed `object`, so narrow before reading them. The `Record<string, unknown>` intersection lets extra server fields ride along |
 | `tool_result` | Result of a tool execution. `tool_call_id` identifies which tool call this result belongs to, `result` contains the tool's return value |
 | `error` | An error occurred during streaming. `error` contains the `LLMError` instance |
@@ -2629,12 +2617,8 @@ type LLMStreamChunk =
 for await (const chunk of session.processLLM({ message: "What's the weather?" })) {
   switch (chunk.type) {
     case 'message':
-      // Update UI with streaming text
+      // Update UI with the reply so far
       updateStreamingText(chunk.message);
-      if (chunk.finish) {
-        // Final response received
-        finalizeResponse(chunk.message);
-      }
       break;
     case 'tool_call':
       // Tool is being executed (handled internally). Entries are typed `object`;
@@ -2730,11 +2714,12 @@ const processor = new LlmProcessor({
   }
 });
 
+let reply = '';
 for await (const chunk of processor.processLLM({ message: "Hello!" })) {
-  if (chunk.type === 'message' && chunk.finish) {
-    console.log('Complete:', chunk.message);
-  }
+  if (chunk.type === 'error') throw chunk.error;
+  if (chunk.type === 'message') reply = chunk.message; // the reply so far
 }
+console.log('Reply:', reply);
 ```
 
 ### Get message history
@@ -2949,7 +2934,7 @@ What changes for `processChat()` callers:
 - **Empty input**: `processChat('')` did nothing. `processLLM({ message: '' })` throws, and whitespace is sent as is, so trim and check the input first.
 - **Chat states**: `processChat()` kept `LLM` and then `ANALYZING` on for the whole turn. The new path adds a `TTS` state, and when each sentence is spoken as it arrives the states overlap: `LLM` stays on until the reply ends while `TTS`, `ANALYZING` and `SPEAKING` come and go for each sentence. The set can also be empty for a moment between steps, and `stopProcessSTT()`, unlike `stopVoiceChat()`, does not turn on `ANALYZING` while the transcript is pending. A UI that re-enables input when the set is empty should track its own "turn in progress" flag instead.
 - **Cancel**: `clearBuffer()` does not stop `processLLM()`, which keeps generating and still adds the unheard reply to the LLM history. Pass a `signal` and abort it as well. Create a new `AbortController` for every turn: an already-aborted signal makes every later `processLLM()` call end at once with no chunks.
-- **Early speech**: `processChat()` started speaking while the reply was still streaming. For the same early start, collect the growing `message` and speak each finished sentence with `processTTS()` → `processSTF()` (Recipe 1 in the Pipelines guide on the documentation site) or `processTTSTF()` (see [AI avatar speaks the 'message'](#ai-avatar-speaks-the-message)), and pass the same `signal`. Do not speak each `chunks` entry: they are raw stream fragments, and `processTTS()` adds a period to text that does not end with `.`, `?` or `!`, so the avatar would pause after every fragment. Each `processTTSTF()` call adds its own chat-log entry, so the reply shows there as one entry per sentence.
+- **Early speech**: `processChat()` started speaking while the reply was still streaming. For the same early start, speak each new `chunks` entry, normally one sentence, with `processTTS()` → `processSTF()` (Recipe 1 in the Pipelines guide on the documentation site) or `processTTSTF()` (see [AI avatar speaks the 'message'](#ai-avatar-speaks-the-message)), and pass the same `signal`. Each `processTTSTF()` call adds its own chat-log entry, so the reply shows there as one entry per sentence.
 - **Echo**: dropping utterances that echo the avatar covers only speech sent with `processTTSTF()`, and only under end-of-turn detection (see [Realtime STT event stream](#realtime-stt-event-stream)). On the `processTTS()` → `processSTF()` path, rely on the browser's echo cancellation or headphones.
 - **Client tools**: a tool that throws now sends `{ error: <message> }` to the LLM instead of `{ result: 'error!' }`, and a turn whose 10th tool round still needs a follow-up LLM call ends with an `LLMError` `error` chunk instead of a reply.
 
@@ -2970,15 +2955,12 @@ async function chat(text: string) {
   const current = new AbortController();
   turn = current;
   try {
-    let queued = 0; // speak one sentence at a time (takeSentences(): see processTTSTF())
+    let spoken = 0; // `chunks` entries already spoken (CJK_SENTENCE_END: see processTTSTF())
     for await (const chunk of session.processLLM({ message, signal: current.signal })) {
       if (chunk.type === 'error') throw chunk.error; // no longer reported to setErrorHandler()
       if (chunk.type !== 'message' || current.signal.aborted) continue;
-      const pending = chunk.message.slice(queued);
-      const { sentences, rest } = chunk.finish
-        ? { sentences: [pending], rest: '' }
-        : takeSentences(pending);
-      queued = chunk.message.length - rest.length;
+      const sentences = chunk.chunks.slice(spoken).flatMap((piece) => piece.split(CJK_SENTENCE_END));
+      spoken = chunk.chunks.length;
       for (const sentence of sentences) {
         if (sentence.trim().length === 0 || current.signal.aborted) continue;
         const audio = await session.processTTS(sentence); // TTS failures go to setErrorHandler()

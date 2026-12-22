@@ -214,30 +214,20 @@ session.subscribeChatLog((chatLog) => {
 
 Full pipeline with individual step control. Use this when you need to handle each stage (LLM response, TTS audio, avatar animation) separately.
 
-Speak the reply one sentence at a time while the LLM is still streaming. Do not wait for the `finish` chunk and speak the whole reply in one call: nothing is heard until the whole paragraph has been synthesized.
+Speak the reply one sentence at a time while the LLM is still streaming. `chunk.chunks` lists the pieces received so far, and each one is normally one sentence, so speak the entries you have not spoken yet. Do not speak the whole reply in one call: nothing is heard until the whole paragraph has been synthesized.
 
 ```typescript
-// Splits finished sentences off `text`; the unfinished tail is kept for later.
-// Japanese and Chinese end marks need no space after them, and a line break
-// ends a sentence too, so list items without end marks are not run together.
-// A number that starts a line (a list item such as `1. `) stays with its item.
-function takeSentences(text: string): { sentences: string[]; rest: string } {
-  const parts = text.split(/(?<=[.?!])(?<!(?:^|\n)\s*\d+\.)\s+|(?<=[。？！])(?![。？！])\s*|\s*\n\s*/);
-  const rest = parts.pop() ?? "";
-  return { sentences: parts, rest };
-}
+// Japanese and Chinese arrive as whole paragraphs, so cut those at their end marks too.
+const CJK_SENTENCE_END = /(?<=[。？！])(?![。？！])/;
 
 try {
   // 1. Stream the LLM response — failures arrive as `error` chunks, not via setErrorHandler
-  let queued = 0; // characters of the reply already spoken
+  let spoken = 0; // `chunks` is cumulative: count the entries already spoken
   for await (const chunk of session.processLLM({ message: "Hello!" })) {
     if (chunk.type === "error") throw chunk.error;
     if (chunk.type !== "message") continue;
-    const pending = chunk.message.slice(queued);
-    const { sentences, rest } = chunk.finish
-      ? { sentences: [pending], rest: "" }
-      : takeSentences(pending);
-    queued = chunk.message.length - rest.length;
+    const sentences = chunk.chunks.slice(spoken).flatMap((piece) => piece.split(CJK_SENTENCE_END));
+    spoken = chunk.chunks.length;
 
     for (const sentence of sentences) {
       if (sentence.trim().length === 0) continue;
@@ -254,7 +244,7 @@ try {
 }
 ```
 
-`processLLM()` throws on an empty `message`, so trim and check user input first. To stop a reply, pass a `signal` to `processLLM()` and abort it together with `clearBuffer()`: `clearBuffer()` alone stops the speech but not the LLM. An aborted stream still ends with a `finish` chunk holding the partial reply, so check `signal.aborted` before speaking it.
+`processLLM()` throws on an empty `message`, so trim and check user input first. To stop a reply, pass a `signal` to `processLLM()` and abort it together with `clearBuffer()`: `clearBuffer()` alone stops the speech but not the LLM. Check `signal.aborted` before speaking each sentence, so that sentences already received are not spoken after the abort.
 
 With voice input (STT → LLM → TTS → STF):
 
@@ -378,18 +368,15 @@ for await (const event of stt) {
   if (event.type !== 'utterance') continue;
   const message = event.text.trim();
   if (message.length === 0) continue; // processLLM() throws on ''
-  let queued = 0; // one sentence per call, with takeSentences() from the chat example
+  let spoken = 0; // one sentence per call, with CJK_SENTENCE_END from the chat example
   for await (const chunk of session.processLLM({ message })) {
     if (chunk.type === 'error') { console.error('LLM error:', chunk.error); break; }
     if (chunk.type !== 'message') continue;
-    const pending = chunk.message.slice(queued);
-    const { sentences, rest } = chunk.finish
-      ? { sentences: [pending], rest: '' }
-      : takeSentences(pending);
+    const sentences = chunk.chunks.slice(spoken).flatMap((piece) => piece.split(CJK_SENTENCE_END));
+    spoken = chunk.chunks.length;
     for (const sentence of sentences) {
       if (sentence.trim().length > 0) session.processTTSTF(sentence);
     }
-    queued = chunk.message.length - rest.length;
   }
 }
 ```
