@@ -15,7 +15,7 @@ All recipes assume a session created as in
 | `session.processLLM(options)` | text → `AsyncGenerator<LLMStreamChunk>` |
 | `session.processTTS(text, options?)` | text → audio `Blob` |
 | `session.processStreamingTTS(text)` | text → PCM chunk stream (streamable voices only) |
-| `session.processSTF(audio, message?)` | audio → avatar lip-sync (`Promise<void>`) |
+| `session.processSTF(audio)` | audio → avatar lip-sync (`Promise<void>`). The second argument, `message`, is deprecated since 2.0.1 |
 | `session.processTTSTF(message)` | text → TTS + STF + chat log |
 | `session.startProcessSTT(options?)` | start microphone capture (`NON_STREAMING` only) |
 | `session.stopProcessSTT(language?)` | stop capture → transcribed text (`NON_STREAMING` only) |
@@ -67,9 +67,11 @@ ends instead of speaking each entry. Pass a `signal` and abort it together with
 
 ```ts
 // Splits finished sentences off `text`; the unfinished tail is kept for later.
-// Japanese and Chinese end marks need no space after them.
+// Japanese and Chinese end marks need no space after them, and a line break
+// ends a sentence too, so list items without end marks are not run together.
+// A number that starts a line (a list item such as `1. `) stays with its item.
 function takeSentences(text: string): { sentences: string[]; rest: string } {
-  const parts = text.split(/(?<=[.?!])\s+|(?<=[。？！])(?![。？！])\s*/);
+  const parts = text.split(/(?<=[.?!])(?<!(?:^|\n)\s*\d+\.)\s+|(?<=[。？！])(?![。？！])\s*|\s*\n\s*/);
   const rest = parts.pop() ?? '';
   return { sentences: parts, rest };
 }
@@ -88,7 +90,7 @@ async function textChatStreaming(
     queue = queue.then(async () => {
       if (signal?.aborted) return;
       const audioBlob = await session.processTTS(sentence);
-      if (audioBlob && !signal?.aborted) await session.processSTF(audioBlob, sentence);
+      if (audioBlob && !signal?.aborted) await session.processSTF(audioBlob);
     });
   };
 
@@ -118,6 +120,14 @@ async function textChatStreaming(
 so lip-sync starts before the whole clip is transmitted. The container is detected
 from the bytes, so no format is passed; the call resolves with `void`.
 
+::: warning Deprecated since 2.0.1
+The optional second argument of `processSTF(audio, message)` has no effect: it is not
+spoken, shown, or added to the chat log. Pass only the audio, as every recipe here does.
+Existing two-argument calls keep working until the argument is removed in the next major
+version. The 1.x three-argument form, `processSTF(audio, format, message)`, does not: it
+rejects with a `TypeError`. To show the text on screen, render it in your own UI.
+:::
+
 Best for: production text chat with low-latency avatar response.
 
 ## Recipe 2: Text chat, sequential (LLM → TTS → STF)
@@ -127,8 +137,10 @@ Best for: production text chat with low-latency avatar response.
   <img src="/pipelines/recipe-2.svg" alt="Text flows through LLM, then TTS, then STF to the avatar">
 </picture>
 
-Collects the whole LLM response first, then speaks it. Simpler to reason about
-when debugging or when you post-process the text before speaking.
+Collects the whole LLM response first, then speaks it one sentence at a time with
+`takeSentences()` from Recipe 1. Simpler to reason about when debugging or when you
+post-process the text before speaking, but speech starts only once the whole reply
+has been generated.
 
 ```ts
 async function textChatSequential(session: Session, text: string) {
@@ -141,10 +153,15 @@ async function textChatSequential(session: Session, text: string) {
     if (chunk.type === 'message' && chunk.finish) response = chunk.message;
     else if (chunk.type === 'error') return console.error('LLM error:', chunk.error);
   }
-  if (response.trim().length === 0) return;
 
-  const audioBlob = await session.processTTS(response);
-  if (audioBlob) await session.processSTF(audioBlob, response); // rejects on STF failure
+  // One sentence per call, even here: a whole reply in one call is synthesized
+  // in full before any of it is spoken.
+  const { sentences, rest } = takeSentences(response);
+  for (const sentence of [...sentences, rest]) {
+    if (sentence.trim().length === 0) continue;
+    const audioBlob = await session.processTTS(sentence);
+    if (audioBlob) await session.processSTF(audioBlob); // rejects on STF failure
+  }
 }
 ```
 
@@ -160,25 +177,34 @@ Best for: debugging, or transforming the LLM response before speaking.
 `processTTSTF()` handles TTS, STF, and the chat log in one call. Use it when
 you do not need separate control over the TTS and STF steps.
 
-Call it once with the finished response. Each `processTTSTF()` call appends its own
-assistant entry to the chat log (not to `getMessageHistory()`) and speaks as one turn, so feeding it
-partial LLM chunks would split one reply into many fragmented entries — collect the
-response first. (When you want speech to start while the reply is still streaming,
-use Recipe 1, which speaks each finished sentence through TTS and STF directly.)
+Send the reply one sentence at a time while the LLM is still streaming, with
+`takeSentences()` from Recipe 1. Do not wait for the `finish` chunk and send the
+whole reply in one call: nothing is spoken until the whole paragraph has been
+synthesized, and a long paragraph can stop partway on some voices. The server
+speaks the calls in order, so the sentences play back to back. Each call appends its
+own assistant entry to the chat log (not to `getMessageHistory()`), so the reply
+shows there as one entry per sentence; to show it as one message, render the
+`message` text from `processLLM()` instead.
 
 ```ts
-async function textChatTTSTF(session: Session, text: string) {
+// Uses takeSentences() from Recipe 1.
+async function textChatTTSTF(session: Session, text: string, signal?: AbortSignal) {
   const message = text.trim();
   if (message.length === 0) return; // processLLM() throws on ''
-  const generator = session.processLLM({ message });
-  let response = '';
 
-  for await (const chunk of generator) {
-    if (chunk.type === 'message' && chunk.finish) response = chunk.message;
-    else if (chunk.type === 'error') return console.error('LLM error:', chunk.error);
+  let queued = 0; // characters of the reply already sent
+  for await (const chunk of session.processLLM({ message, signal })) {
+    if (chunk.type === 'error') return console.error('LLM error:', chunk.error);
+    if (chunk.type !== 'message' || signal?.aborted) continue;
+    const pending = chunk.message.slice(queued);
+    const { sentences, rest } = chunk.finish
+      ? { sentences: [pending], rest: '' }
+      : takeSentences(pending);
+    for (const sentence of sentences) {
+      if (sentence.trim().length > 0) session.processTTSTF(sentence);
+    }
+    queued = chunk.message.length - rest.length;
   }
-
-  if (response.trim().length > 0) session.processTTSTF(response);
 }
 ```
 
@@ -311,14 +337,8 @@ Stop the cycle explicitly with `stt.stop()`.
 const stt = session.startRealtimeSTT({ language: 'ko' });
 endButton.onclick = () => stt.stop();
 for await (const event of stt) {
-  if (event.type === 'utterance') {
-    const message = event.text.trim();
-    if (message.length === 0) continue; // processLLM() throws on ''
-    for await (const chunk of session.processLLM({ message })) {
-      if (chunk.type === 'error') { console.error('LLM error:', chunk.error); break; }
-      if (chunk.type === 'message' && chunk.finish) session.processTTSTF(chunk.message);
-    }
-  }
+  // Recipe 3: the reply is spoken one sentence at a time while it streams
+  if (event.type === 'utterance') await textChatTTSTF(session, event.text);
 }
 ```
 
@@ -332,9 +352,9 @@ three words. Words are counted by spaces, so Japanese or Chinese text without sp
 is never dropped. Speech from Recipe 1 or 2 (`processSTF()`) is not compared, so if you
 answer with those here, rely on the browser's echo cancellation or headphones.
 
-If the loop `await`s `processLLM` inside the `utterance` handler (as shown in
-Recipe 6), turns are serial — the next utterance is not picked up until the previous
-one finishes. Two turns overlap only if the caller does not await `processLLM` before
+If the loop `await`s the reply inside the `utterance` handler (as shown above),
+turns are serial — the next utterance is not picked up until the previous one
+finishes. Two turns overlap only if the caller does not await the reply before
 handling the next event. For a strict one-at-a-time flow when not awaiting, drop
 incoming utterances while a turn is in flight.
 

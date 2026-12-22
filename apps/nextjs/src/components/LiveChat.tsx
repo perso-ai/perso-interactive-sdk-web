@@ -179,7 +179,7 @@ export default function LiveChat() {
 			return;
 		}
 		// The blob may be MP3 or WAV; processSTF detects the container from the bytes.
-		await currentSession.processSTF(audioBlob, chunk);
+		await currentSession.processSTF(audioBlob);
 	}
 
 	/** Sequential: collects all LLM chunks first, then runs TTS/STF one by one. Simpler flow, useful for debugging. */

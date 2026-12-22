@@ -91,26 +91,42 @@ session.setSrc(document.getElementById('video') as HTMLVideoElement);
 Full pipeline with individual step control. Use this when you need to handle
 each stage (LLM response, TTS audio, avatar animation) separately.
 
+Speak the reply one sentence at a time while the LLM is still streaming. Do not wait
+for the `finish` chunk and speak the whole reply in one call: nothing is heard until
+the whole paragraph has been synthesized.
+
 ```ts
+// Splits finished sentences off `text`; the unfinished tail is kept for later.
+// Japanese and Chinese end marks need no space after them, and a line break
+// ends a sentence too, so list items without end marks are not run together.
+// A number that starts a line (a list item such as `1. `) stays with its item.
+function takeSentences(text: string): { sentences: string[]; rest: string } {
+  const parts = text.split(/(?<=[.?!])(?<!(?:^|\n)\s*\d+\.)\s+|(?<=[。？！])(?![。？！])\s*|\s*\n\s*/);
+  const rest = parts.pop() ?? '';
+  return { sentences: parts, rest };
+}
+
 try {
-  // 1. Get LLM response — failures arrive as `error` chunks, not via setErrorHandler
-  const llmGenerator = session.processLLM({ message: 'Hello!' });
-  let llmResponse = '';
-  for await (const chunk of llmGenerator) {
+  // 1. Stream the LLM response — failures arrive as `error` chunks, not via setErrorHandler
+  let queued = 0; // characters of the reply already spoken
+  for await (const chunk of session.processLLM({ message: 'Hello!' })) {
     if (chunk.type === 'error') throw chunk.error;
-    if (chunk.type === 'message' && chunk.finish) {
-      llmResponse = chunk.message;
+    if (chunk.type !== 'message') continue;
+    const pending = chunk.message.slice(queued);
+    const { sentences, rest } = chunk.finish
+      ? { sentences: [pending], rest: '' }
+      : takeSentences(pending);
+    queued = chunk.message.length - rest.length;
+
+    for (const sentence of sentences) {
+      if (sentence.trim().length === 0) continue;
+      // 2. Convert one sentence to speech (a TTS failure resolves `undefined` and goes to setErrorHandler)
+      const audioBlob = await session.processTTS(sentence);
+      // 3. Animate avatar with audio — decoded locally and streamed to the server,
+      //    so the avatar starts speaking before the whole clip has been transmitted.
+      //    Rejects with an STFError on failure.
+      if (audioBlob) await session.processSTF(audioBlob);
     }
-  }
-
-  // 2. Convert text to speech (a TTS failure resolves `undefined` and goes to setErrorHandler)
-  const audioBlob = await session.processTTS(llmResponse);
-
-  // 3. Animate avatar with audio — decoded locally and streamed to the server,
-  //    so the avatar starts speaking before the whole clip has been transmitted.
-  //    Rejects with an STFError on failure.
-  if (audioBlob) {
-    await session.processSTF(audioBlob, llmResponse);
   }
 } catch (error) {
   console.error('Chat turn failed:', error);
@@ -125,8 +141,9 @@ stream still ends with a `finish` chunk holding the partial reply, so check
 
 `processSTF()` always streams: the clip is decoded in the browser and sent as PCM
 rather than uploaded as a file. The container is detected from the audio bytes, so
-no format is passed; the optional second argument is a caption. The call resolves
-with `void`, not a file reference. See
+no format is passed. The call resolves with `void`, not a file reference. Pass only the
+audio: the optional second argument, `message`, is deprecated since 2.0.1 and has no
+effect. It will be removed in the next major version. See
 [How audio reaches the avatar (STF)](/api/#how-audio-reaches-the-avatar-stf).
 
 With voice input (STT → LLM → TTS → STF):
@@ -244,13 +261,21 @@ the difference is that multiple `utterance` events arrive without calling `stop(
 const stt = session.startRealtimeSTT({ language: 'ko' });
 endButton.onclick = () => stt.stop();
 for await (const event of stt) {
-  if (event.type === 'utterance') {
-    const message = event.text.trim();
-    if (message.length === 0) continue; // processLLM() throws on ''
-    for await (const chunk of session.processLLM({ message })) {
-      if (chunk.type === 'error') { console.error('LLM error:', chunk.error); break; }
-      if (chunk.type === 'message' && chunk.finish) session.processTTSTF(chunk.message);
+  if (event.type !== 'utterance') continue;
+  const message = event.text.trim();
+  if (message.length === 0) continue; // processLLM() throws on ''
+  let queued = 0; // one sentence per call, with takeSentences() from the chat example
+  for await (const chunk of session.processLLM({ message })) {
+    if (chunk.type === 'error') { console.error('LLM error:', chunk.error); break; }
+    if (chunk.type !== 'message') continue;
+    const pending = chunk.message.slice(queued);
+    const { sentences, rest } = chunk.finish
+      ? { sentences: [pending], rest: '' }
+      : takeSentences(pending);
+    for (const sentence of sentences) {
+      if (sentence.trim().length > 0) session.processTTSTF(sentence);
     }
+    queued = chunk.message.length - rest.length;
   }
 }
 ```

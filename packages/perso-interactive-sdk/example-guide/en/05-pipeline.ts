@@ -23,6 +23,59 @@ import {
 } from 'perso-interactive-sdk-web/client';
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Helper: speak an LLM reply one sentence at a time
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Splits finished sentences off `text`; the unfinished tail is kept for later.
+ * Japanese and Chinese end marks need no space after them, and a line break
+ * ends a sentence too, so list items without end marks are not run together.
+ * A number that starts a line (a list item such as `1. `) stays with its item.
+ */
+function takeSentences(text: string): { sentences: string[]; rest: string } {
+	const parts = text.split(/(?<=[.?!])(?<!(?:^|\n)\s*\d+\.)\s+|(?<=[。？！])(?![。？！])\s*|\s*\n\s*/);
+	const rest = parts.pop() ?? '';
+	return { sentences: parts, rest };
+}
+
+/**
+ * Streams the LLM reply and speaks each sentence as soon as it is complete
+ * (TTS, then STF), instead of waiting for the `finish` chunk and speaking the
+ * whole reply at once: a whole paragraph in one TTS call is synthesized in full
+ * before any of it is heard. Returns the reply. LLM errors are logged and end
+ * the turn; an STF failure rejects.
+ */
+async function speakReplyBySentence(session: Session, message: string): Promise<string> {
+	let queued = 0; // characters of the reply already spoken
+	let reply = '';
+	for await (const chunk of session.processLLM({ message })) {
+		if (chunk.type === 'error') {
+			console.error('LLM error:', chunk.error); // not reported to setErrorHandler()
+			return reply;
+		}
+		if (chunk.type !== 'message') continue;
+		reply = chunk.message;
+		const pending = reply.slice(queued);
+		const { sentences, rest } = chunk.finish
+			? { sentences: [pending], rest: '' }
+			: takeSentences(pending);
+		queued = reply.length - rest.length;
+
+		for (const sentence of sentences) {
+			if (sentence.trim().length === 0) continue;
+			// TTS: one sentence. A failure resolves `undefined` and goes to setErrorHandler().
+			const audioBlob = await session.processTTS(sentence);
+			if (!audioBlob) continue;
+			// STF: the avatar lip-syncs this sentence. Rejects with STFError on failure.
+			// Pass only the audio: the second argument, `message`, is deprecated since
+			// 2.0.1 and has no effect.
+			await session.processSTF(audioBlob);
+		}
+	}
+	return reply;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Pattern 1: Voice Chat (STT → LLM → TTS → STF)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -50,41 +103,13 @@ async function example_voiceChat_fullPipeline(session: Session) {
 	}
 	console.log('[User]', userText);
 
-	// ── Step 2: LLM — Ask the AI and receive a response ────────────────
+	// ── Steps 2-4: LLM → TTS → STF, one sentence at a time ─────────────
 
-	const llmGenerator = session.processLLM({ message: userText });
-	let aiResponse = '';
-
-	for await (const chunk of llmGenerator) {
-		if (chunk.type === 'message' && chunk.finish) {
-			aiResponse = chunk.message;
-		} else if (chunk.type === 'error') {
-			console.error('LLM error:', chunk.error);
-			return;
-		}
-	}
-
-	if (aiResponse.trim().length === 0) {
-		console.warn('AI returned an empty response.');
-		return;
-	}
-	console.log('[AI]', aiResponse);
-
-	// ── Step 3: TTS — Convert AI response to speech ────────────────────
-
-	const audioBlob = await session.processTTS(aiResponse);
-
-	if (!audioBlob) {
-		console.warn('TTS conversion failed.');
-		return;
-	}
-
-	// ── Step 4: STF — Avatar lip-sync with the speech ──────────────────
-
-	// Passing audioBlob to STF makes the avatar move its mouth in sync with the audio.
-	// The second parameter is an optional caption echoed on the server's `stf` response.
+	// The avatar starts speaking while the LLM is still streaming: each finished
+	// sentence goes through TTS and then STF on its own.
 	try {
-		await session.processSTF(audioBlob, aiResponse);
+		const aiResponse = await speakReplyBySentence(session, userText);
+		console.log('[AI]', aiResponse);
 	} catch (error) {
 		console.error('STF failed:', error); // STFError; processSTF() rejects on failure
 		return;
@@ -106,30 +131,13 @@ async function example_voiceChat_fullPipeline(session: Session) {
  * Simpler than voice chat since there's no STT step.
  */
 async function example_textChat_withAvatar(session: Session, userMessage: string) {
-	// Generate AI response with LLM. processLLM() throws on an empty message.
+	// processLLM() throws on an empty message.
 	const message = userMessage.trim();
 	if (message.length === 0) return;
-	const llmGenerator = session.processLLM({ message });
-	let aiResponse = '';
 
-	for await (const chunk of llmGenerator) {
-		if (chunk.type === 'message' && chunk.finish) {
-			aiResponse = chunk.message;
-		} else if (chunk.type === 'error') {
-			console.error('LLM error:', chunk.error);
-			return;
-		}
-	}
-
-	if (aiResponse.trim().length === 0) return;
-
-	// Convert to speech with TTS
-	const audioBlob = await session.processTTS(aiResponse);
-	if (!audioBlob) return;
-
-	// Avatar lip-sync with STF (rejects with STFError on failure)
+	// LLM → TTS → STF, one sentence at a time while the reply streams
 	try {
-		await session.processSTF(audioBlob, aiResponse);
+		await speakReplyBySentence(session, message);
 	} catch (error) {
 		console.error('STF failed:', error);
 	}
@@ -164,7 +172,7 @@ async function example_introMessage(sessionId: string, introMessage: string) {
 			try {
 				const audioBlob = await session.processTTS(introMessage);
 				if (audioBlob) {
-					await session.processSTF(audioBlob, introMessage); // rejects with STFError on failure
+					await session.processSTF(audioBlob); // rejects with STFError on failure
 				}
 			} catch (error) {
 				console.error('Intro failed:', error);
@@ -238,17 +246,10 @@ async function example_pipeline_withTools(sessionId: string) {
 	//   2. AI decides to call the get_weather tool
 	//   3. Executes the tool (the function defined above)
 	//   4. Makes a follow-up LLM call including the result
-	// Then speak the final response (Pattern 2).
+	// The reply is spoken one sentence at a time as it streams (see the helper above).
 	// The session's clientTools apply to every turn; pass `tools` only to override them.
 	try {
-		let reply = '';
-		for await (const chunk of session.processLLM({ message: "What's the weather like in Seoul?" })) {
-			if (chunk.type === 'error') throw chunk.error; // not reported to setErrorHandler()
-			if (chunk.type === 'message' && chunk.finish) reply = chunk.message;
-		}
-		if (!reply) return;
-		const audioBlob = await session.processTTS(reply);
-		if (audioBlob) await session.processSTF(audioBlob, reply); // rejects on STF failure
+		await speakReplyBySentence(session, "What's the weather like in Seoul?");
 	} catch (error) {
 		console.error('Turn failed:', error);
 	}
@@ -330,7 +331,7 @@ async function example_fullLifecycle(
 			try {
 				const audioBlob = await session.processTTS(introMessage);
 				if (audioBlob) {
-					await session.processSTF(audioBlob, introMessage); // rejects with STFError on failure
+					await session.processSTF(audioBlob); // rejects with STFError on failure
 				}
 			} catch (error) {
 				console.error('Intro failed:', error);

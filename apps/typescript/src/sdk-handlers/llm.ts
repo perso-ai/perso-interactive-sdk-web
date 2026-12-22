@@ -17,7 +17,7 @@ async function synthesizeChunk(
 	}
 	if (!options?.skipSTF) {
 		// The blob may be MP3 or WAV; processSTF detects the container from the bytes.
-		await session.processSTF(audioBlob, chunk);
+		await session.processSTF(audioBlob);
 	}
 }
 

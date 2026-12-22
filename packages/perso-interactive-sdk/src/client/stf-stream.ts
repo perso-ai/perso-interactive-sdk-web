@@ -42,7 +42,7 @@ const DEFAULT_FLUSH_TIMEOUT_MS = 30000;
 
 export interface StfStreamOptions {
 	perso: Perso;
-	/** Caption the server echoes back on its `stf` response. */
+	/** Sent with the start frame, but the server ignores it. */
 	message?: string;
 	/** PCM bytes per outbound frame. Must be even and fit the base64 cap. */
 	chunkBytes?: number;
@@ -203,7 +203,7 @@ export class StfStream {
 	 *
 	 * Resolves once `stf-streaming-end` has been handed to the channel. That is
 	 * transmission, not playback: the avatar's speech is reported separately by
-	 * the server's `stf` message, which is what drives the session's SPEAKING
+	 * the server's `render-state` messages, which drive the session's SPEAKING
 	 * state.
 	 */
 	end(): Promise<void> {

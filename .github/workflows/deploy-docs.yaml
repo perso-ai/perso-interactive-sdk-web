@@ -2,7 +2,8 @@ name: Deploy Docs to GitHub Pages
 
 on:
   push:
-    branches: [master]
+    # master on this repo; main on the public mirror, which receives a copy of this file
+    branches: [master, main]
     paths:
       - 'apps/docs/**'
       - 'core/api-docs.md'
