@@ -26,27 +26,18 @@ import {
 // Helper: speak an LLM reply one sentence at a time
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * Splits finished sentences off `text`; the unfinished tail is kept for later.
- * Japanese and Chinese end marks need no space after them, and a line break
- * ends a sentence too, so list items without end marks are not run together.
- * A number that starts a line (a list item such as `1. `) stays with its item.
- */
-function takeSentences(text: string): { sentences: string[]; rest: string } {
-	const parts = text.split(/(?<=[.?!])(?<!(?:^|\n)\s*\d+\.)\s+|(?<=[。？！])(?![。？！])\s*|\s*\n\s*/);
-	const rest = parts.pop() ?? '';
-	return { sentences: parts, rest };
-}
+// Japanese and Chinese arrive as whole paragraphs, so cut those at their end marks too.
+const CJK_SENTENCE_END = /(?<=[。？！])(?![。？！])/;
 
 /**
- * Streams the LLM reply and speaks each sentence as soon as it is complete
- * (TTS, then STF), instead of waiting for the `finish` chunk and speaking the
- * whole reply at once: a whole paragraph in one TTS call is synthesized in full
- * before any of it is heard. Returns the reply. LLM errors are logged and end
- * the turn; an STF failure rejects.
+ * Streams the LLM reply and speaks each sentence as soon as it arrives (TTS, then
+ * STF), instead of speaking the whole reply at once: a whole paragraph in one TTS
+ * call is synthesized in full before any of it is heard. chunk.chunks lists the
+ * pieces received so far, and each one is normally one sentence. Returns the reply.
+ * LLM errors are logged and end the turn; an STF failure rejects.
  */
 async function speakReplyBySentence(session: Session, message: string): Promise<string> {
-	let queued = 0; // characters of the reply already spoken
+	let spoken = 0; // `chunks` is cumulative: count the entries already spoken
 	let reply = '';
 	for await (const chunk of session.processLLM({ message })) {
 		if (chunk.type === 'error') {
@@ -55,11 +46,8 @@ async function speakReplyBySentence(session: Session, message: string): Promise<
 		}
 		if (chunk.type !== 'message') continue;
 		reply = chunk.message;
-		const pending = reply.slice(queued);
-		const { sentences, rest } = chunk.finish
-			? { sentences: [pending], rest: '' }
-			: takeSentences(pending);
-		queued = reply.length - rest.length;
+		const sentences = chunk.chunks.slice(spoken).flatMap((piece) => piece.split(CJK_SENTENCE_END));
+		spoken = chunk.chunks.length;
 
 		for (const sentence of sentences) {
 			if (sentence.trim().length === 0) continue;

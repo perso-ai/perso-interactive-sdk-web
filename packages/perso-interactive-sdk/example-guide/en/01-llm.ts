@@ -62,7 +62,7 @@ async function initSession(sessionId: string): Promise<Session> {
  *
  * This approach is suitable for:
  *   - Displaying LLM responses on screen with a real-time typing effect
- *   - Controlling TTS or STF separately after the LLM response
+ *   - Speaking the reply one sentence at a time while it streams (see 05-pipeline.ts)
  *   - Observing tool calls and their results as they happen
  */
 async function example_processLLM(session: Session) {
@@ -75,35 +75,30 @@ async function example_processLLM(session: Session) {
 	const llmGenerator = session.processLLM({ message: userMessage });
 
 	let fullResponse = '';
-	// Number of text fragments already rendered (see the 'message' case).
-	let renderedFragments = 0;
+	// Number of chunk.chunks entries already rendered (see the 'message' case).
+	let renderedChunks = 0;
 
 	for await (const chunk of llmGenerator) {
 		switch (chunk.type) {
 			// ── 'message' type: AI response text ────────────────────────
 
 			case 'message':
-				// chunk.chunks:  CUMULATIVE list of every text fragment received so
-				//                far in this turn — NOT just the newly arrived ones
+				// chunk.chunks:  CUMULATIVE list of the pieces received so far in this
+				//                turn, normally one sentence each — NOT just the new ones
 				// chunk.message: Full accumulated response text so far
 				// chunk.finish:  Whether the response is complete (true = last chunk)
 
-				// For a typing effect, render only the fragments you have not shown yet.
+				// For a typing effect, render only the entries you have not shown yet.
 				// Iterating over the whole chunk.chunks array would re-print everything
 				// on every chunk. The final finish:true chunk repeats the same array, so
 				// it normally adds nothing new here.
-				for (const text of chunk.chunks.slice(renderedFragments)) {
+				for (const text of chunk.chunks.slice(renderedChunks)) {
 					console.log(text);
 				}
-				renderedFragments = chunk.chunks.length;
+				renderedChunks = chunk.chunks.length;
 				// Alternatively, simply replace the displayed text with chunk.message.
 
-				if (chunk.finish) {
-					// Response complete! Get the full text.
-					fullResponse = chunk.message;
-					console.log('\n--- Response Complete ---');
-					console.log('Full response:', fullResponse);
-				}
+				fullResponse = chunk.message;
 				break;
 
 			// ── 'tool_call' type: AI requested a function call ──────────
@@ -142,11 +137,15 @@ async function example_processLLM(session: Session) {
 				} else {
 					console.error('LLM error occurred:', chunk.error);
 				}
-				break;
+				return '';
 		}
 	}
 
 	// ── 2) Use the Response ─────────────────────────────────────────────
+
+	// The loop has ended, so fullResponse now holds the whole reply.
+	console.log('\n--- Response Complete ---');
+	console.log('Full response:', fullResponse);
 
 	// Use fullResponse freely — display it on screen, store it, etc.
 	// To make the avatar speak, do not pass the whole reply to TTS at once:
@@ -188,16 +187,16 @@ async function example_processLLM_withCancel(session: Session) {
 		signal: controller.signal // Pass AbortSignal
 	});
 
+	let response = '';
 	for await (const chunk of llmGenerator) {
-		if (chunk.type === 'message' && chunk.finish) {
-			// After an abort this is the partial text received so far.
-			const label = controller.signal.aborted ? 'Partial response:' : 'Full response:';
-			console.log(label, chunk.message);
-		}
+		if (chunk.type === 'error') return console.error('LLM error:', chunk.error);
+		if (chunk.type === 'message') response = chunk.message;
 	}
 
 	// Reached both on completion and on cancellation — no exception either way.
-	console.log('LLM stream ended.');
+	// After an abort, response holds the partial text received so far.
+	const label = controller.signal.aborted ? 'Partial response:' : 'Full response:';
+	console.log(label, response);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

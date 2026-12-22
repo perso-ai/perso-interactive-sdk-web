@@ -59,22 +59,15 @@ Need avatar speech?
 Speaks each finished sentence while the LLM is still streaming, so the avatar starts
 speaking before the full response is generated. Lowest time-to-first-speech.
 
-`chunks` entries are raw stream fragments, not sentences, and `processTTS()` adds a
-period to text that does not end with `.`, `?` or `!`, so the recipe cuts the growing
-`message` at sentence
-ends instead of speaking each entry. Pass a `signal` and abort it together with
-`clearBuffer()` to stop the reply: `clearBuffer()` alone does not stop the LLM.
+`chunk.chunks` lists the pieces of the reply received so far. The server cuts the reply
+at sentence ends, so each entry is normally one sentence, sometimes a shorter phrase,
+and the recipe speaks the entries it has not spoken yet. Pass a `signal` and abort it
+together with `clearBuffer()` to stop the reply: `clearBuffer()` alone does not stop
+the LLM.
 
 ```ts
-// Splits finished sentences off `text`; the unfinished tail is kept for later.
-// Japanese and Chinese end marks need no space after them, and a line break
-// ends a sentence too, so list items without end marks are not run together.
-// A number that starts a line (a list item such as `1. `) stays with its item.
-function takeSentences(text: string): { sentences: string[]; rest: string } {
-  const parts = text.split(/(?<=[.?!])(?<!(?:^|\n)\s*\d+\.)\s+|(?<=[。？！])(?![。？！])\s*|\s*\n\s*/);
-  const rest = parts.pop() ?? '';
-  return { sentences: parts, rest };
-}
+// Japanese and Chinese arrive as whole paragraphs, so cut those at their end marks too.
+const CJK_SENTENCE_END = /(?<=[。？！])(?![。？！])/;
 
 async function textChatStreaming(
   session: Session,
@@ -94,7 +87,7 @@ async function textChatStreaming(
     });
   };
 
-  let queued = 0; // characters of `message` already handed to speak()
+  let spoken = 0; // `chunks` is cumulative: count the entries already handed to speak()
   let full = '';
   for await (const chunk of session.processLLM({ message, signal })) {
     if (chunk.type === 'error') {
@@ -103,12 +96,9 @@ async function textChatStreaming(
     }
     if (chunk.type !== 'message') continue;
     full = chunk.message;
-    const pending = full.slice(queued);
-    const { sentences, rest } = chunk.finish
-      ? { sentences: [pending], rest: '' }
-      : takeSentences(pending);
+    const sentences = chunk.chunks.slice(spoken).flatMap((piece) => piece.split(CJK_SENTENCE_END));
+    spoken = chunk.chunks.length;
     sentences.forEach(speak);
-    queued = full.length - rest.length;
   }
 
   await queue; // rejects with an STFError if a turn failed
@@ -137,27 +127,27 @@ Best for: production text chat with low-latency avatar response.
   <img src="/pipelines/recipe-2.svg" alt="Text flows through LLM, then TTS, then STF to the avatar">
 </picture>
 
-Collects the whole LLM response first, then speaks it one sentence at a time with
-`takeSentences()` from Recipe 1. Simpler to reason about when debugging or when you
+Collects the whole LLM response first, then speaks it one sentence at a time, using
+the `chunks` entries as in Recipe 1. Simpler to reason about when debugging or when you
 post-process the text before speaking, but speech starts only once the whole reply
 has been generated.
 
 ```ts
+// Uses CJK_SENTENCE_END from Recipe 1.
 async function textChatSequential(session: Session, text: string) {
   const message = text.trim();
   if (message.length === 0) return; // processLLM() throws on ''
   const generator = session.processLLM({ message });
-  let response = '';
+  let pieces: string[] = [];
 
   for await (const chunk of generator) {
-    if (chunk.type === 'message' && chunk.finish) response = chunk.message;
+    if (chunk.type === 'message') pieces = chunk.chunks; // every piece so far
     else if (chunk.type === 'error') return console.error('LLM error:', chunk.error);
   }
 
   // One sentence per call, even here: a whole reply in one call is synthesized
   // in full before any of it is spoken.
-  const { sentences, rest } = takeSentences(response);
-  for (const sentence of [...sentences, rest]) {
+  for (const sentence of pieces.flatMap((piece) => piece.split(CJK_SENTENCE_END))) {
     if (sentence.trim().length === 0) continue;
     const audioBlob = await session.processTTS(sentence);
     if (audioBlob) await session.processSTF(audioBlob); // rejects on STF failure
@@ -177,33 +167,29 @@ Best for: debugging, or transforming the LLM response before speaking.
 `processTTSTF()` handles TTS, STF, and the chat log in one call. Use it when
 you do not need separate control over the TTS and STF steps.
 
-Send the reply one sentence at a time while the LLM is still streaming, with
-`takeSentences()` from Recipe 1. Do not wait for the `finish` chunk and send the
-whole reply in one call: nothing is spoken until the whole paragraph has been
-synthesized, and a long paragraph can stop partway on some voices. The server
-speaks the calls in order, so the sentences play back to back. Each call appends its
-own assistant entry to the chat log (not to `getMessageHistory()`), so the reply
-shows there as one entry per sentence; to show it as one message, render the
-`message` text from `processLLM()` instead.
+Send the reply one sentence at a time while the LLM is still streaming, using the
+`chunks` entries as in Recipe 1. Do not send the whole reply in one call: nothing is
+spoken until the whole paragraph has been synthesized, and a long paragraph can stop
+partway on some voices. The server speaks the calls in order, so the sentences play
+back to back. Each call appends its own assistant entry to the chat log (not to
+`getMessageHistory()`), so the reply shows there as one entry per sentence; to show it
+as one message, render the `message` text from `processLLM()` instead.
 
 ```ts
-// Uses takeSentences() from Recipe 1.
+// Uses CJK_SENTENCE_END from Recipe 1.
 async function textChatTTSTF(session: Session, text: string, signal?: AbortSignal) {
   const message = text.trim();
   if (message.length === 0) return; // processLLM() throws on ''
 
-  let queued = 0; // characters of the reply already sent
+  let spoken = 0; // `chunks` entries already sent
   for await (const chunk of session.processLLM({ message, signal })) {
     if (chunk.type === 'error') return console.error('LLM error:', chunk.error);
     if (chunk.type !== 'message' || signal?.aborted) continue;
-    const pending = chunk.message.slice(queued);
-    const { sentences, rest } = chunk.finish
-      ? { sentences: [pending], rest: '' }
-      : takeSentences(pending);
+    const sentences = chunk.chunks.slice(spoken).flatMap((piece) => piece.split(CJK_SENTENCE_END));
+    spoken = chunk.chunks.length;
     for (const sentence of sentences) {
       if (sentence.trim().length > 0) session.processTTSTF(sentence);
     }
-    queued = chunk.message.length - rest.length;
   }
 }
 ```
@@ -427,11 +413,12 @@ Get an AI response without speaking it.
 
 ```ts
 async function askLLM(session: Session, message: string): Promise<string> {
+  let reply = '';
   for await (const chunk of session.processLLM({ message })) {
-    if (chunk.type === 'message' && chunk.finish) return chunk.message;
     if (chunk.type === 'error') throw chunk.error;
+    if (chunk.type === 'message') reply = chunk.message; // the reply so far
   }
-  return '';
+  return reply;
 }
 ```
 
@@ -452,7 +439,7 @@ async function llmWithTools(session: Session, message: string) {
   for await (const chunk of session.processLLM({ message })) {
     switch (chunk.type) {
       case 'message':
-        if (chunk.finish) console.log('Complete:', chunk.message);
+        console.log('Reply so far:', chunk.message);
         break;
       case 'tool_call':
         console.log('Tool called:', chunk.tool_calls);

@@ -271,17 +271,8 @@ async function example_stt_realtimePushToTalk(session: Session) {
 	return finalText;
 }
 
-/**
- * Splits finished sentences off `text`; the unfinished tail is kept for later.
- * Japanese and Chinese end marks need no space after them, and a line break
- * ends a sentence too, so list items without end marks are not run together.
- * A number that starts a line (a list item such as `1. `) stays with its item.
- */
-function takeSentences(text: string): { sentences: string[]; rest: string } {
-	const parts = text.split(/(?<=[.?!])(?<!(?:^|\n)\s*\d+\.)\s+|(?<=[。？！])(?![。？！])\s*|\s*\n\s*/);
-	const rest = parts.pop() ?? '';
-	return { sentences: parts, rest };
-}
+// Japanese and Chinese arrive as whole paragraphs, so cut those at their end marks too.
+const CJK_SENTENCE_END = /(?<=[。？！])(?![。？！])/;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // STREAMING: Hands-Free Conversation (end_of_turn_detection)
@@ -328,23 +319,21 @@ async function example_stt_handsFreeConversation(session: Session) {
 			if (forLlm.length === 0) continue; // processLLM() throws on ''
 
 			// Speak the reply one sentence at a time while it streams, not the
-			// whole reply after `finish`: a long paragraph is synthesized in full
-			// before any of it is heard.
-			let queued = 0; // characters of the reply already sent
+			// whole reply at once: a long paragraph is synthesized in full before
+			// any of it is heard. chunk.chunks is cumulative and each entry is
+			// normally one sentence, so send only the entries not sent yet.
+			let spoken = 0;
 			for await (const chunk of session.processLLM({ message: forLlm })) {
 				if (chunk.type === 'error') {
 					console.error('LLM error:', chunk.error); // not reported to setErrorHandler()
 					break;
 				}
 				if (chunk.type !== 'message') continue;
-				const pending = chunk.message.slice(queued);
-				const { sentences, rest } = chunk.finish
-					? { sentences: [pending], rest: '' }
-					: takeSentences(pending);
+				const sentences = chunk.chunks.slice(spoken).flatMap((piece) => piece.split(CJK_SENTENCE_END));
+				spoken = chunk.chunks.length;
 				for (const sentence of sentences) {
 					if (sentence.trim().length > 0) session.processTTSTF(sentence);
 				}
-				queued = chunk.message.length - rest.length;
 			}
 		}
 	}
